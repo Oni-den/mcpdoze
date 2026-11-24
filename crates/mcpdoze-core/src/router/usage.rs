@@ -194,6 +194,7 @@ impl Router {
                 broker: crate::proctree::self_memory(),
                 sessions,
                 instances,
+                ..SampleInput::default()
             }
         })
         .await
@@ -220,6 +221,7 @@ impl Router {
                     instance: instance.clone(),
                     startup_ms: startup.as_millis() as u64,
                     generation: *generation,
+                    ..SpawnEvent::default()
                 }),
                 LifecycleEvent::Unloaded {
                     generation,
@@ -311,6 +313,7 @@ impl Router {
             cached: extras.cached,
             dup,
             session: Some(session_key),
+            ..CallEvent::default()
         }));
     }
 }

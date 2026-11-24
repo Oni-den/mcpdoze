@@ -16,12 +16,17 @@
 //! * Retention: a monthly file is deleted once its whole month is older
 //!   than `retention_days`; checked at start and every few hours.
 //! * The "direct" counterfactual of each sample: per server, the last
-//!   measured private memory of one instance times the sessions that called
-//!   it during the sample window. It is an estimate (see `docs/STATS.md`).
+//!   measured private memory of one instance times the live clients (the
+//!   baseline), split into an idle-unload and a sharing part. The older
+//!   window estimate (`est_direct_mb`) is kept as the lower bound. All of
+//!   it is an estimate (see `docs/STATS.md`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+pub mod error_class;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -31,7 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::StatsConfig;
+use crate::config::{Scope, StatsConfig};
 use crate::proctree::TreeMemory;
 
 /// Events buffered between the request path and the writer thread.
@@ -134,6 +139,30 @@ pub fn session_key(id: &str) -> u64 {
     h.max(1)
 }
 
+/// In-memory key of a stateless client: SHA-256 over a per-run `salt`, the
+/// peer address and the `User-Agent`, truncated to 64 bits and never 0.
+/// Returns [`STATELESS_SESSION`] when both `ip` and `user_agent` are absent.
+/// The key is never written anywhere.
+pub fn client_key(salt: u64, ip: Option<IpAddr>, user_agent: Option<&str>) -> u64 {
+    if ip.is_none() && user_agent.is_none() {
+        return STATELESS_SESSION;
+    }
+    let mut h = Sha256::new();
+    h.update(salt.to_be_bytes());
+    h.update([0]);
+    if let Some(ip) = ip {
+        h.update(ip.to_string().as_bytes());
+    }
+    h.update([0]);
+    if let Some(ua) = user_agent {
+        h.update(ua.as_bytes());
+    }
+    let d = h.finalize();
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&d[..8]);
+    u64::from_be_bytes(b).max(1)
+}
+
 fn mb(bytes: u64) -> f64 {
     round1(bytes as f64 / MB)
 }
@@ -145,10 +174,11 @@ fn round1(v: f64) -> f64 {
 // ------------------------------------------------------------------ events
 
 /// What a forwarded call was.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallKind {
     /// `tools/call`.
+    #[default]
     Tool,
     /// `prompts/get`.
     Prompt,
@@ -169,7 +199,7 @@ impl CallKind {
 }
 
 /// One forwarded agent request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CallEvent {
     /// Unix time in ms (completion).
     pub ts: u64,
@@ -187,8 +217,9 @@ pub struct CallEvent {
     /// JSON-RPC error code, when the response is an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<i64>,
-    /// Classified failure kind (a `diag` kind such as `stalled`), when the
-    /// call failed in a way the broker can classify.
+    /// Classified failure kind (a `diag` kind such as `stalled`,
+    /// `config_error` or `http_auth`), when the call failed in a way the
+    /// broker can classify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail: Option<String>,
     /// The backend was not running when the call arrived.
@@ -230,13 +261,20 @@ pub struct CallEvent {
     /// logged, never the arguments or their hash.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dup: bool,
+    /// Class of an `isError` tool result (see [`error_class::classify`]);
+    /// the text itself is never logged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+    /// The call was retried once after a backend crash.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retried: bool,
     /// In memory only: the calling session (concurrency counting).
     #[serde(skip)]
     pub session: Option<u64>,
 }
 
 /// A backend process came up.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpawnEvent {
     /// Unix time in ms.
     pub ts: u64,
@@ -249,6 +287,9 @@ pub struct SpawnEvent {
     pub startup_ms: u64,
     /// Lifecycle generation.
     pub generation: u64,
+    /// Started ahead of a call (prewarm); such a spawn has no cold-start call.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prewarm: bool,
 }
 
 /// A backend process went away.
@@ -261,7 +302,7 @@ pub struct UnloadEvent {
     /// [`short_hash`] of the instance key (scoped instances only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
-    /// `idle`, `crash`, `stop` or `reload`.
+    /// `idle`, `crash`, `stop`, `reload` or `memory` (memory budget).
     pub reason: String,
     /// How long the process ran.
     pub uptime_s: u64,
@@ -306,10 +347,16 @@ pub struct ServerSample {
     pub sessions: usize,
     /// Last measured private MB of one instance times `sessions`.
     pub est_direct_mb: f64,
+    /// Last measured private MB of one instance (0 while unmeasured).
+    #[serde(default)]
+    pub per_instance_mb: f64,
+    /// `per_instance_mb` times the live clients (configured local servers).
+    #[serde(default)]
+    pub baseline_mb: f64,
 }
 
 /// Periodic measurement.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SampleEvent {
     /// Unix time in ms.
     pub ts: u64,
@@ -333,6 +380,33 @@ pub struct SampleEvent {
     pub saved_mb: f64,
     /// Events dropped so far (queue full).
     pub dropped: u64,
+    /// Live clients: stored sessions plus live stateless clients. Absent
+    /// (`None`) in samples written before v0.4, which also lack every field
+    /// below; summaries average only samples that have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clients: Option<usize>,
+    /// The stateless part of `clients`.
+    #[serde(default)]
+    pub stateless_clients: usize,
+    /// Memory if every live client kept every configured local server
+    /// resident (sum of per-server baselines).
+    #[serde(default)]
+    pub baseline_mb: f64,
+    /// Part of the saving due to idle unload (includes the broker's cost).
+    #[serde(default)]
+    pub saved_idle_mb: f64,
+    /// Part of the saving due to sharing one instance between clients.
+    #[serde(default)]
+    pub saved_sharing_mb: f64,
+    /// `baseline_mb - actual_mb` (= idle + sharing).
+    #[serde(default)]
+    pub saved_total_mb: f64,
+    /// The old window estimate (`est_direct_mb`), kept as a lower bound.
+    #[serde(default)]
+    pub lower_bound_mb: f64,
+    /// Configured local servers without a measurement yet.
+    #[serde(default)]
+    pub unmeasured: usize,
 }
 
 /// One line of the log.
@@ -384,6 +458,24 @@ pub struct SampleInput {
     pub sessions: usize,
     /// Every running (stdio) instance.
     pub instances: Vec<InstanceMeasure>,
+    /// Live clients: stored sessions plus live stateless clients.
+    pub clients: usize,
+    /// The stateless part of `clients`.
+    pub stateless_clients: usize,
+    /// Every configured, enabled server (see [`ConfiguredServer`]).
+    pub configured: Vec<ConfiguredServer>,
+}
+
+/// A configured, enabled server, for the baseline of a sample.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfiguredServer {
+    /// Server name.
+    pub name: String,
+    /// Instance scope.
+    pub scope: Scope,
+    /// Runs as a local (stdio) process; HTTP servers use no local memory
+    /// and contribute 0.
+    pub local: bool,
 }
 
 // -------------------------------------------------------------- aggregator
@@ -400,7 +492,60 @@ pub struct Aggregator {
     last_sample_ms: Option<u64>,
 }
 
+/// Bytes read from the end of the current log file when seeding.
+const SEED_TAIL: u64 = 1024 * 1024;
+
+/// `per_instance_mb` per server from the newest sample of the log file of
+/// `now_ms`'s month in `dir` that carries any (only the last MiB of the file
+/// is read). Empty when there is none, so a restart never fails because of
+/// it.
+pub fn read_seed(dir: &Path, now_ms: u64) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    let Ok(mut f) = File::open(dir.join(file_name_for(now_ms))) else {
+        return out;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return out;
+    };
+    let start = len.saturating_sub(SEED_TAIL);
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
+        return out;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if start > 0 {
+        lines.next(); // a partial first line
+    }
+    for line in lines {
+        if !line.contains("\"ev\":\"sample\"") {
+            continue;
+        }
+        if let Ok(Event::Sample(s)) = serde_json::from_str::<Event>(line) {
+            let found: HashMap<String, f64> = s
+                .servers
+                .into_iter()
+                .filter(|x| x.per_instance_mb > 0.0)
+                .map(|x| (x.server, x.per_instance_mb))
+                .collect();
+            if !found.is_empty() {
+                // Newest sample wins; servers it lacks keep older values.
+                out.extend(found);
+            }
+        }
+    }
+    out
+}
+
 impl Aggregator {
+    /// Seeds the last measured size per server (see [`read_seed`]); a value
+    /// already measured in this run is kept.
+    pub fn seed(&mut self, per_instance_mb: HashMap<String, f64>) {
+        for (k, v) in per_instance_mb {
+            self.per_instance_mb.entry(k).or_insert(v);
+        }
+    }
+
     /// Updates state from an event and completes it (unload `rss_mb`).
     pub fn on_event(&mut self, ev: &mut Event) {
         match ev {
@@ -465,7 +610,32 @@ impl Aggregator {
                 names.push(k.clone());
             }
         }
+        // Configured local servers with a known size are listed even when
+        // idle: they carry the baseline.
+        let n = input.clients as f64;
+        let mut unmeasured = 0;
+        let mut baseline = 0.0;
+        let mut sharing = 0.0;
+        let mut baselines: HashMap<&str, f64> = HashMap::new();
+        for c in input.configured.iter().filter(|c| c.local) {
+            let per = self.per_instance_mb.get(&c.name).copied().unwrap_or(0.0);
+            if per <= 0.0 {
+                unmeasured += 1;
+                continue;
+            }
+            let k = by_server.get(&c.name).map_or(0, |a| a.instances);
+            let direct = n * per;
+            baseline += direct;
+            if c.scope != Scope::PerSession {
+                sharing += per * (n - k.max(1) as f64).max(0.0);
+            }
+            baselines.insert(c.name.as_str(), direct);
+            if !by_server.contains_key(&c.name) && !window.contains_key(&c.name) {
+                names.push(c.name.clone());
+            }
+        }
         names.sort();
+        names.dedup();
         let mut servers = Vec::new();
         let mut est_total = 0.0;
         let mut backends = 0.0;
@@ -480,6 +650,8 @@ impl Aggregator {
             backends += private;
             running += a.instances;
             servers.push(ServerSample {
+                baseline_mb: round1(baselines.get(name.as_str()).copied().unwrap_or(0.0)),
+                per_instance_mb: round1(per),
                 server: name,
                 instances: a.instances,
                 pids: a.pids,
@@ -490,7 +662,19 @@ impl Aggregator {
             });
         }
         let actual = input.broker.private_bytes as f64 / MB + backends;
+        let saved_total = round1(baseline - actual);
+        let saved_sharing = round1(sharing);
         SampleEvent {
+            clients: Some(input.clients),
+            stateless_clients: input.stateless_clients,
+            baseline_mb: round1(baseline),
+            // The identity total = idle + sharing holds by construction,
+            // also when a running backend is not a configured local server.
+            saved_idle_mb: round1(saved_total - saved_sharing),
+            saved_sharing_mb: saved_sharing,
+            saved_total_mb: saved_total,
+            lower_bound_mb: round1(est_total),
+            unmeasured,
             ts,
             interval_s,
             broker_rss_mb: mb(input.broker.rss_bytes),
@@ -743,12 +927,14 @@ impl Stats {
         let (tx, rx) = mpsc::sync_channel(queue.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
         let interval = Duration::from_secs(cfg.sample_interval_secs.max(1));
+        let mut agg = Aggregator::default();
+        agg.seed(read_seed(&dir, now_ms()));
         let writer = Writer {
             dir: dir.clone(),
             retention_days: cfg.retention_days.max(1),
             interval,
             dropped: dropped.clone(),
-            agg: Aggregator::default(),
+            agg,
             file: None,
             dirty: false,
             last_flush: Instant::now(),
@@ -884,6 +1070,37 @@ pub struct ServerSummary {
     /// Classified call failures by kind.
     #[serde(default)]
     pub failures: BTreeMap<String, u64>,
+    /// Calls with an `isError` result by `error_class`.
+    #[serde(default)]
+    pub error_classes: BTreeMap<String, u64>,
+    /// Calls retried once after a backend crash.
+    #[serde(default)]
+    pub retried: u64,
+    /// Seconds covered by samples in which a backend of the server ran.
+    #[serde(default)]
+    pub resident_s: u64,
+    /// Distinct UTC minutes with at least one call.
+    #[serde(default)]
+    pub call_minutes: u64,
+    /// `1 - min(call_minutes * 60, resident_s) / resident_s`; 0 when never
+    /// resident.
+    #[serde(default)]
+    pub idle_tail_share: f64,
+    /// Average private MB over the samples in which a backend ran.
+    #[serde(default)]
+    pub avg_private_mb: f64,
+    /// 90th percentile of gaps between calls shorter than 10 minutes (s).
+    #[serde(default)]
+    pub gap_p90_s: f64,
+    /// Suggested `idle_ttl` in seconds; absent under 20 calls or without gaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_idle_ttl_s: Option<u64>,
+    /// 95th percentile of `spawn_wait_ms` over cold calls.
+    #[serde(default)]
+    pub cold_p95_ms: u64,
+    /// 95th percentile of `startup_ms` over spawn events.
+    #[serde(default)]
+    pub startup_p95_ms: u64,
 }
 
 /// Size of one server's tool list as served to agents (live catalog).
@@ -939,6 +1156,37 @@ pub struct MemorySummary {
     pub avg_saved_mb: f64,
     /// Sum of `saved_mb * interval` in MB-hours.
     pub mb_hours_saved: f64,
+    /// Samples that carry the baseline fields; the averages below use only
+    /// these.
+    #[serde(default)]
+    pub samples_with_baseline: u64,
+    /// Average live clients.
+    #[serde(default)]
+    pub avg_clients: f64,
+    /// Average baseline (every client keeps every local server resident).
+    #[serde(default)]
+    pub avg_baseline_mb: f64,
+    /// Average saving by idle unload.
+    #[serde(default)]
+    pub avg_saved_idle_mb: f64,
+    /// Average saving by sharing.
+    #[serde(default)]
+    pub avg_saved_sharing_mb: f64,
+    /// Average total saving.
+    #[serde(default)]
+    pub avg_saved_total_mb: f64,
+    /// Sum of `saved_total_mb * interval` in MB-hours.
+    #[serde(default)]
+    pub mb_hours_saved_total: f64,
+    /// Average of the lower-bound estimate (the old method).
+    #[serde(default)]
+    pub avg_lower_bound_mb: f64,
+    /// Most configured local servers without a measurement in one sample.
+    #[serde(default)]
+    pub max_unmeasured: u64,
+    /// Time with a backend running over total sampled time (0..1).
+    #[serde(default)]
+    pub resident_share: f64,
 }
 
 /// Summary of the log over a period (`mcpdoze stats`, `GET /admin/v1/stats`).
@@ -1004,6 +1252,61 @@ pub struct SummaryBuilder {
     peak_actual: f64,
     peak_est: f64,
     mb_hours: f64,
+    extra: BTreeMap<String, ServerExtra>,
+    base: BaselineSums,
+    total_s: u64,
+    resident_total_s: u64,
+}
+
+/// Per-server accumulators for the lifecycle fields.
+#[derive(Debug, Default)]
+struct ServerExtra {
+    call_ts: Vec<u64>,
+    minutes: BTreeSet<u64>,
+    cold_waits: Vec<u64>,
+    startups: Vec<u64>,
+    resident_s: u64,
+    private_sum: f64,
+    private_n: u64,
+}
+
+/// Sums over the samples that carry the baseline fields.
+#[derive(Debug, Default)]
+struct BaselineSums {
+    n: u64,
+    clients: f64,
+    baseline: f64,
+    idle: f64,
+    sharing: f64,
+    total: f64,
+    lower: f64,
+    mb_hours: f64,
+    max_unmeasured: u64,
+}
+
+/// Calls further apart than this are not "gaps" within one burst of use.
+const GAP_MAX_MS: u64 = 10 * 60 * 1000;
+/// Minimum calls before an idle TTL is suggested.
+const TTL_MIN_CALLS: u64 = 20;
+
+/// 90th percentile gap and the idle TTL it suggests.
+fn gap_stats(ts: &mut [u64], calls: u64) -> (f64, Option<u64>) {
+    ts.sort_unstable();
+    let mut gaps: Vec<u64> = ts
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|g| *g < GAP_MAX_MS)
+        .collect();
+    if gaps.is_empty() {
+        return (0.0, None);
+    }
+    gaps.sort_unstable();
+    let p90_s = percentile(&gaps, 90.0) as f64 / 1000.0;
+    let ttl = (calls >= TTL_MIN_CALLS).then(|| {
+        let up30 = ((1.5 * p90_s) / 30.0).ceil() as u64 * 30;
+        up30.clamp(60, 600)
+    });
+    (round1(p90_s), ttl)
 }
 
 impl SummaryBuilder {
@@ -1045,10 +1348,20 @@ impl SummaryBuilder {
                 if let Some(k) = &c.fail {
                     *s.failures.entry(k.clone()).or_default() += 1;
                 }
+                if let Some(k) = &c.error_class {
+                    *s.error_classes.entry(k.clone()).or_default() += 1;
+                }
+                s.retried += u64::from(c.retried);
                 if c.cold_start {
                     s.cold_starts += 1;
                 }
                 d.push(c.duration_ms);
+                let x = self.extra.entry(c.server.clone()).or_default();
+                x.call_ts.push(c.ts);
+                x.minutes.insert(c.ts / 60_000);
+                if c.cold_start {
+                    x.cold_waits.push(c.spawn_wait_ms);
+                }
                 if c.kind == CallKind::Tool {
                     let (t, sizes) = self
                         .tools
@@ -1072,7 +1385,14 @@ impl SummaryBuilder {
                     sizes.push(c.bytes_out);
                 }
             }
-            Event::Spawn(e) => self.server(&e.server).0.spawns += 1,
+            Event::Spawn(e) => {
+                self.server(&e.server).0.spawns += 1;
+                self.extra
+                    .entry(e.server.clone())
+                    .or_default()
+                    .startups
+                    .push(e.startup_ms);
+            }
             Event::Unload(e) => {
                 *self
                     .server(&e.server)
@@ -1096,6 +1416,29 @@ impl SummaryBuilder {
                 self.mb_hours += e.saved_mb * e.interval_s as f64 / 3600.0;
                 self.peak_sessions = self.peak_sessions.max(e.sessions);
                 self.dropped = self.dropped.max(e.dropped);
+                self.total_s += e.interval_s;
+                if e.running_instances > 0 {
+                    self.resident_total_s += e.interval_s;
+                }
+                for s in e.servers.iter().filter(|s| s.instances > 0) {
+                    self.server(&s.server);
+                    let x = self.extra.entry(s.server.clone()).or_default();
+                    x.resident_s += e.interval_s;
+                    x.private_sum += s.private_mb;
+                    x.private_n += 1;
+                }
+                if let Some(clients) = e.clients {
+                    let b = &mut self.base;
+                    b.n += 1;
+                    b.clients += clients as f64;
+                    b.baseline += e.baseline_mb;
+                    b.idle += e.saved_idle_mb;
+                    b.sharing += e.saved_sharing_mb;
+                    b.total += e.saved_total_mb;
+                    b.lower += e.lower_bound_mb;
+                    b.mb_hours += e.saved_total_mb * e.interval_s as f64 / 3600.0;
+                    b.max_unmeasured = b.max_unmeasured.max(e.unmeasured as u64);
+                }
             }
         }
     }
@@ -1103,6 +1446,7 @@ impl SummaryBuilder {
     /// The summary.
     pub fn finish(self) -> Summary {
         let n = self.samples.max(1) as f64;
+        let mut extra = self.extra;
         let servers = self
             .servers
             .into_values()
@@ -1112,9 +1456,34 @@ impl SummaryBuilder {
                 s.p95_ms = percentile(&d, 95.0);
                 s.error_rate = ratio(s.errors, s.calls);
                 s.cold_start_rate = ratio(s.cold_starts, s.calls);
+                if let Some(mut x) = extra.remove(&s.server) {
+                    s.resident_s = x.resident_s;
+                    s.call_minutes = x.minutes.len() as u64;
+                    if s.resident_s > 0 {
+                        let used = (s.call_minutes * 60).min(s.resident_s);
+                        s.idle_tail_share = 1.0 - ratio(used, s.resident_s);
+                        s.idle_tail_share = (s.idle_tail_share * 1000.0).round() / 1000.0;
+                    }
+                    if x.private_n > 0 {
+                        s.avg_private_mb = round1(x.private_sum / x.private_n as f64);
+                    }
+                    (s.gap_p90_s, s.suggested_idle_ttl_s) = gap_stats(&mut x.call_ts, s.calls);
+                    x.cold_waits.sort_unstable();
+                    x.startups.sort_unstable();
+                    s.cold_p95_ms = percentile(&x.cold_waits, 95.0);
+                    s.startup_p95_ms = percentile(&x.startups, 95.0);
+                }
                 s
             })
             .collect();
+        let bn = self.base.n.max(1) as f64;
+        let bavg = |v: f64| {
+            if self.base.n == 0 {
+                0.0
+            } else {
+                round1(v / bn)
+            }
+        };
         let mut server_bytes: HashMap<String, u64> = HashMap::new();
         for (t, _) in self.tools.values() {
             *server_bytes.entry(t.server.clone()).or_default() += t.total_bytes;
@@ -1161,6 +1530,16 @@ impl SummaryBuilder {
                 peak_est_direct_mb: round1(self.peak_est),
                 avg_saved_mb: avg(self.sum_saved),
                 mb_hours_saved: round1(self.mb_hours),
+                samples_with_baseline: self.base.n,
+                avg_clients: bavg(self.base.clients),
+                avg_baseline_mb: bavg(self.base.baseline),
+                avg_saved_idle_mb: bavg(self.base.idle),
+                avg_saved_sharing_mb: bavg(self.base.sharing),
+                avg_saved_total_mb: bavg(self.base.total),
+                mb_hours_saved_total: round1(self.base.mb_hours),
+                avg_lower_bound_mb: bavg(self.base.lower),
+                max_unmeasured: self.base.max_unmeasured,
+                resident_share: ratio(self.resident_total_s, self.total_s),
             },
         }
     }

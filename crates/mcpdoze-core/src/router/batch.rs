@@ -213,5 +213,6 @@ fn record(router: &Router, session: &Session, started: Instant, bytes_in: u64, r
         cached: false,
         dup: false,
         session: Some(session_key),
+        ..CallEvent::default()
     }));
 }

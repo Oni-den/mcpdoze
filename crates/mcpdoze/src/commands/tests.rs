@@ -577,6 +577,7 @@ fn stats_rendering() {
             spawns: 2,
             unloads: [("idle".to_owned(), 2)].into_iter().collect(),
             failures: Default::default(),
+            ..ServerSummary::default()
         }],
         memory: MemorySummary {
             samples: 3,
@@ -586,6 +587,7 @@ fn stats_rendering() {
             peak_est_direct_mb: 150.0,
             avg_saved_mb: 70.0,
             mb_hours_saved: 3.5,
+            ..MemorySummary::default()
         },
         ..Summary::default()
     };
