@@ -215,6 +215,7 @@ impl Router {
                 LifecycleEvent::Spawned {
                     generation,
                     startup,
+                    ..
                 } => Event::Spawn(SpawnEvent {
                     ts,
                     server: server.clone(),

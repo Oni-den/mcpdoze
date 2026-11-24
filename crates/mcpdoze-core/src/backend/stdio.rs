@@ -30,6 +30,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use super::failure::{kind, FailClass, StartError};
 use super::jsonrpc::{self, Kind};
 use super::{handle_server_request, BackendEvents, BackendSpec, ClientSide, Reply};
 use crate::diag::{BackendView, DiagTap, Dir, ExitView, FrameType, IdType, Phase, StderrView};
@@ -72,6 +73,10 @@ pub enum CallError {
     /// response the broker could not accept such as an oversize line).
     #[error("backend unavailable: {0}")]
     Unavailable(String),
+    /// The backend refuses calls for now (`config_error`, `http_auth`); the
+    /// text is the whole message, without the `backend unavailable` prefix.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Who a backend call belongs to; kept in the id map until the response.
@@ -181,6 +186,22 @@ impl StderrRing {
             ts_ms: crate::stats::now_ms(),
             line,
         });
+    }
+
+    /// Lines written since the ring was created.
+    pub(crate) fn total(&self) -> u64 {
+        lock(&self.0).total
+    }
+
+    /// The buffered lines with a sequence number above `mark` (a former
+    /// [`total`](Self::total)), oldest first.
+    pub(crate) fn lines_since(&self, mark: u64) -> Vec<String> {
+        lock(&self.0)
+            .q
+            .iter()
+            .filter(|e| e.seq > mark)
+            .map(|e| e.line.clone())
+            .collect()
     }
 
     /// Snapshot of the buffered lines, oldest first.
@@ -422,6 +443,8 @@ pub struct StdioConn {
     exit: watch::Receiver<Option<ExitInfo>>,
     protocol: Mutex<Option<String>>,
     diag: Arc<ConnDiag>,
+    /// Set once stderr reached EOF.
+    stderr_done: watch::Receiver<bool>,
 }
 
 impl std::fmt::Debug for StdioConn {
@@ -503,7 +526,11 @@ impl StdioConn {
             closed_tx,
             diag.clone(),
         ));
-        tokio::spawn(stderr_loop(BufReader::new(stdio.stderr), stderr));
+        let (stderr_tx, stderr_done) = watch::channel(false);
+        tokio::spawn(async move {
+            stderr_loop(BufReader::new(stdio.stderr), stderr).await;
+            let _ = stderr_tx.send(true);
+        });
         tracing::debug!(server, pid, "backend spawned");
         Ok(Self {
             generation,
@@ -520,13 +547,23 @@ impl StdioConn {
             exit,
             protocol: Mutex::new(None),
             diag,
+            stderr_done,
         })
+    }
+
+    /// Waits up to `grace` for stderr to reach EOF, so the last lines of a
+    /// process that exited are in the ring.
+    pub(crate) async fn stderr_drained(&self, grace: Duration) {
+        let mut rx = self.stderr_done.clone();
+        let _ = tokio::time::timeout(grace, rx.wait_for(|d| *d)).await;
     }
 
     /// Performs the broker's `initialize` handshake as one synthetic client,
     /// then sends `notifications/initialized`. Returns the backend's
-    /// `initialize` result.
-    pub(crate) async fn initialize(&self) -> Result<Value, String> {
+    /// `initialize` result. A closed connection is
+    /// [`FailClass::StartExit`]; an error answer or an unusable frame is
+    /// [`FailClass::InitError`].
+    pub(crate) async fn initialize(&self) -> Result<Value, StartError> {
         let params = json!({
             "protocolVersion": BACKEND_PROTOCOL_VERSION,
             // Only what the broker can serve for this instance's scope.
@@ -537,7 +574,7 @@ impl StdioConn {
         let resp = self
             .call("initialize", params, CallMeta::default())
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(init_call_error)?;
         self.diag.counters.reach(Phase::InitReplied);
         let Some(result) = resp.get("result").cloned() else {
             if self.diag.tap.enabled() {
@@ -546,14 +583,18 @@ impl StdioConn {
                 let msg = err.and_then(|e| e["message"].as_str()).unwrap_or("");
                 self.diag.init_error(None, Some((code, msg)));
             }
-            return Err(format!(
-                "initialize failed: {}",
-                resp.get("error").cloned().unwrap_or(Value::Null)
+            return Err(StartError::new(
+                FailClass::InitError,
+                kind::INIT_ERROR,
+                format!(
+                    "initialize failed: {}",
+                    resp.get("error").cloned().unwrap_or(Value::Null)
+                ),
             ));
         };
         self.notify("notifications/initialized", json!({}))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(init_call_error)?;
         // Accepted whatever it is; kept so diagnostics can show a mismatch.
         *lock(&self.protocol) = result
             .get("protocolVersion")
@@ -779,6 +820,18 @@ impl StdioConn {
             }
         }
         fail_all(&self.pending, None);
+    }
+}
+
+/// Classifies a failed handshake call: a closed connection is an exit
+/// before `initialize` was answered, anything else a handshake error.
+fn init_call_error(e: CallError) -> StartError {
+    match e {
+        CallError::Closed => {
+            StartError::new(FailClass::StartExit, kind::EXIT_UNEXPECTED, e.to_string())
+                .reason("exited before answering initialize")
+        }
+        e => StartError::new(FailClass::InitError, kind::INIT_ERROR, e.to_string()),
     }
 }
 

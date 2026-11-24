@@ -6,7 +6,10 @@
 //!   stdin/stdout, request-id remapping and the broker's own `initialize`.
 //! * [`lifecycle`]: the per-instance state machine (lazy start, idle TTL,
 //!   crash backoff) that owns at most one [`stdio`] connection at a time.
+//! * [`failure`]: failure classes of starts and crashes, their waits and the
+//!   scrubbed cause line shown to agents.
 
+pub mod failure;
 pub mod headers_helper;
 pub mod http;
 pub mod jsonrpc;
@@ -24,6 +27,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 pub use crate::config::SubscriptionPolicy;
+pub use failure::{FailClass, FailureView, StartError};
 pub use lifecycle::{
     CallGuard, Instance, LifecycleEvent, LifecycleHook, SpawnHook, StateKind, Tuning, UnloadReason,
 };
@@ -159,6 +163,9 @@ pub struct BackendSpec {
     /// A call with no answer after this long fails with -32000 and is
     /// recorded as `stalled` (`None`: wait for as long as the agent does).
     pub call_timeout: Option<Duration>,
+    /// Retry a read-only tool call once after the backend crashed with it in
+    /// flight (default true).
+    pub retry_read_only: bool,
 }
 
 /// Variable agents carry the broker token in; never inherited by backends.
@@ -185,6 +192,7 @@ impl BackendSpec {
             strip_env: BTreeSet::from([TOKEN_ENV_VAR.to_string()]),
             subscriptions: SubscriptionPolicy::default(),
             call_timeout: None,
+            retry_read_only: true,
         }
     }
 
@@ -263,6 +271,12 @@ impl BackendSpec {
     /// Sets the start timeout.
     pub fn start_timeout(mut self, t: Duration) -> Self {
         self.start_timeout = t;
+        self
+    }
+
+    /// Sets whether a read-only call is retried once after a crash.
+    pub fn retry_read_only(mut self, on: bool) -> Self {
+        self.retry_read_only = on;
         self
     }
 }
@@ -356,10 +370,11 @@ impl Conn {
         }
     }
 
-    pub(crate) async fn initialize(&self) -> Result<Value, String> {
+    /// The broker's `initialize` handshake, with the failure classified.
+    pub(crate) async fn initialize(&self) -> Result<Value, StartError> {
         match self {
             Conn::Stdio(c) => c.initialize().await,
-            Conn::Http(c) => c.initialize().await,
+            Conn::Http(c) => c.initialize_classified().await,
         }
     }
 

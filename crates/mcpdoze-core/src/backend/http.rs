@@ -36,6 +36,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
+use super::failure::{kind, FailClass, StartError};
 use super::headers_helper;
 use super::jsonrpc::{self, Kind};
 use super::stdio::{lock, BACKEND_PROTOCOL_VERSION};
@@ -145,6 +146,37 @@ impl XErr {
             XKind::Other(m) => m,
         })
     }
+}
+
+/// Classifies a failed `initialize` exchange.
+fn init_xerr(e: XErr) -> StartError {
+    let (class, k, reason) = match &e.kind {
+        XKind::Status(c @ (401 | 403)) => (
+            FailClass::Auth,
+            kind::HTTP_AUTH,
+            format!("upstream answered HTTP {c}"),
+        ),
+        XKind::Status(c) => (
+            FailClass::Http,
+            kind::HTTP_STATUS,
+            format!("upstream answered HTTP {c}"),
+        ),
+        XKind::SessionGone => (
+            FailClass::Http,
+            kind::HTTP_STATUS,
+            "upstream session lost".to_owned(),
+        ),
+        XKind::Transport(_) => (
+            FailClass::Http,
+            kind::CONNECT_FAILED,
+            "upstream connection failed".to_owned(),
+        ),
+        XKind::Other(m) if matches!(e.diag, DKind::HttpTimeout) => {
+            (FailClass::StartTimeout, kind::INIT_TIMEOUT, m.clone())
+        }
+        XKind::Other(m) => (FailClass::InitError, kind::INIT_ERROR, m.clone()),
+    };
+    StartError::new(class, k, e.into_call().to_string()).reason(reason)
 }
 
 /// Class of a body from its media type and first bytes.
@@ -351,6 +383,12 @@ impl HttpConn {
 
     /// The broker's own `initialize` handshake with the upstream.
     pub async fn initialize(self: &Arc<Self>) -> Result<Value, String> {
+        self.initialize_classified().await.map_err(|e| e.message)
+    }
+
+    /// [`initialize`](Self::initialize) with the failure classified
+    /// (401/403 is [`FailClass::Auth`]).
+    pub(crate) async fn initialize_classified(self: &Arc<Self>) -> Result<Value, StartError> {
         let _g = self.init_lock.lock().await;
         self.do_init().await
     }
@@ -386,8 +424,11 @@ impl HttpConn {
         lock(&self.headers).clone()
     }
 
-    async fn do_init(self: &Arc<Self>) -> Result<Value, String> {
-        self.refresh_headers().await?;
+    async fn do_init(self: &Arc<Self>) -> Result<Value, StartError> {
+        self.refresh_headers().await.map_err(|e| {
+            StartError::new(FailClass::InitError, kind::INIT_ERROR, e)
+                .reason("the headers helper failed")
+        })?;
         {
             let mut s = lock(&self.session);
             s.id = None;
@@ -405,9 +446,16 @@ impl HttpConn {
             .await
             .map_err(|e| {
                 self.diag_xerr(&e, false);
-                (*e).into_call().to_string()
+                init_xerr(*e)
             })?;
-        let resp = ex.response.ok_or("initialize returned no response")?;
+        let resp = ex.response.ok_or_else(|| {
+            StartError::new(
+                FailClass::InitError,
+                kind::INIT_ERROR,
+                "initialize returned no response",
+            )
+            .reason("initialize returned no response")
+        })?;
         let Some(result) = resp.get("result").cloned() else {
             if let Some(tap) = self.tap() {
                 let err = &resp["error"];
@@ -422,9 +470,13 @@ impl HttpConn {
                     None,
                 );
             }
-            return Err(format!(
-                "initialize failed: {}",
-                resp.get("error").cloned().unwrap_or(Value::Null)
+            return Err(StartError::new(
+                FailClass::InitError,
+                kind::INIT_ERROR,
+                format!(
+                    "initialize failed: {}",
+                    resp.get("error").cloned().unwrap_or(Value::Null)
+                ),
             ));
         };
         let protocol = result["protocolVersion"].as_str().map(str::to_owned);
@@ -447,7 +499,10 @@ impl HttpConn {
         }
         self.notify("notifications/initialized", json!({}))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                StartError::new(FailClass::Http, kind::CONNECT_FAILED, e.to_string())
+                    .reason("upstream connection failed")
+            })?;
         *lock(&self.init) = result.clone();
         Ok(result)
     }
@@ -459,7 +514,7 @@ impl HttpConn {
             return Ok(());
         }
         tracing::info!(server = %self.server, "re-initialising upstream session");
-        self.do_init().await.map(|_| ())
+        self.do_init().await.map(|_| ()).map_err(|e| e.message)
     }
 
     async fn reconnect(self: &Arc<Self>, epoch: u64) -> Result<(), CallError> {
@@ -477,7 +532,9 @@ impl HttpConn {
         Err(CallError::Unavailable(last))
     }
 
-    fn mark_closed(&self) {
+    /// Fails pending calls and reports the connection closed (the lifecycle
+    /// then treats it as a crash).
+    pub(crate) fn mark_closed(&self) {
         if let Some(h) = lock(&self.listen).take() {
             h.abort();
         }

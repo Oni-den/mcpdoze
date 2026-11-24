@@ -16,26 +16,41 @@
 //!   deadline, so the unload is abandoned) or finds `Draining`/`Stopping`, waits
 //!   for the stop to finish and starts a fresh process.
 //! * Concurrent callers during `Starting` share one start (a watch channel).
-//! * A crash (stdout closes while `Running`) fails in-flight calls, moves to
-//!   `Failed` with exponential backoff, and the next call after the backoff
-//!   respawns. Calls during the backoff fail fast.
+//! * A crash (stdout closes while `Running`) fails in-flight calls and moves
+//!   to `Failed`. The first crash after a healthy run restarts on the next
+//!   call at once; repeated crashes back off exponentially. Calls during a
+//!   backoff fail fast.
+//! * Start failures are classified ([`super::failure`]): the wait before the
+//!   next start depends on the class (no wait for `http_auth`, a fixed
+//!   re-check for `config_error`). A first failed start that timed out,
+//!   exited or failed its handshake is retried once inside the same
+//!   `Starting` state, so waiting callers see one start. A shutdown during
+//!   that retry wins: the retry is abandoned.
+//! * A caller that waited for a start which failed gets that failure, even
+//!   when the class has no wait, so one call starts at most once.
 //!
 //! All timing uses `tokio::time`, so pure state-machine tests can run under
 //! `tokio::time::pause`. Tests with real processes should use short real
 //! durations instead (auto-advance would fire timeouts while waiting on
 //! process I/O).
 
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
+use super::failure::{
+    crash_outcome, kind, one_line, pick_cause, scrub_context, signature, start_outcome, FailClass,
+    Failure, FailureView, StartError, DETERMINISTIC_WINDOW,
+};
 use super::http::HttpConn;
 use super::stdio::{lock, InstCounters, StderrRing, StdioConn, EXIT_DRAIN, STATE_NAMES};
 use super::{BackendEvents, BackendSpec, CallError, Conn, SubscriptionPolicy};
-use crate::diag::{BackendView, DiagTap, ExitView, StderrView};
+use crate::diag::{
+    launcher_basename, BackendView, DiagTap, ExitView, Phase, Salt, ScrubContext, StderrView,
+};
 use crate::proctree::ExitInfo;
 
 /// Timing knobs of the lifecycle; defaults follow the development plan.
@@ -84,16 +99,20 @@ pub enum UnloadReason {
     Stop,
     /// Stopped because a config reload changed or removed the server.
     Reload,
+    /// Unloaded while idle to stay within a memory budget or limit. Not a
+    /// failure: no backoff, the failure count is untouched.
+    Memory,
 }
 
 impl UnloadReason {
-    /// Lower-case name (`idle`, `crash`, `stop`, `reload`).
+    /// Lower-case name (`idle`, `crash`, `stop`, `reload`, `memory`).
     pub fn as_str(self) -> &'static str {
         match self {
             UnloadReason::Idle => "idle",
             UnloadReason::Crash => "crash",
             UnloadReason::Stop => "stop",
             UnloadReason::Reload => "reload",
+            UnloadReason::Memory => "memory",
         }
     }
 }
@@ -105,8 +124,11 @@ pub enum LifecycleEvent {
     Spawned {
         /// Lifecycle generation of the process.
         generation: u64,
-        /// From the start decision to `Running`.
+        /// From the start decision to `Running` (a transparent start retry
+        /// included).
         startup: Duration,
+        /// The start was a prewarm ([`Instance::prewarm`]), not a call.
+        prewarm: bool,
     },
     /// A process went away.
     Unloaded {
@@ -143,11 +165,22 @@ pub enum StateKind {
 
 enum State {
     Stopped,
-    Starting { done: watch::Receiver<bool> },
-    Running { conn: Arc<Conn>, idle: Arc<Notify> },
-    Draining { done: watch::Receiver<bool> },
-    Stopping { done: watch::Receiver<bool> },
-    Failed { until: Instant, error: String },
+    /// `cancel` is set by a shutdown or drain: no start retry after it.
+    Starting {
+        done: watch::Receiver<bool>,
+        cancel: Arc<watch::Sender<bool>>,
+    },
+    Running {
+        conn: Arc<Conn>,
+        idle: Arc<Notify>,
+    },
+    Draining {
+        done: watch::Receiver<bool>,
+    },
+    Stopping {
+        done: watch::Receiver<bool>,
+    },
+    Failed(Box<Failure>),
 }
 
 impl StateKind {
@@ -176,13 +209,20 @@ impl State {
             State::Running { .. } => StateKind::Running,
             State::Draining { .. } => StateKind::Draining,
             State::Stopping { .. } => StateKind::Stopping,
-            State::Failed { .. } => StateKind::Failed,
+            State::Failed(_) => StateKind::Failed,
+        }
+    }
+
+    /// Sets the cancel flag of a start under way (no retry after it).
+    fn cancel_start(&self) {
+        if let State::Starting { cancel, .. } = self {
+            let _ = cancel.send(true);
         }
     }
 
     fn done(&self) -> Option<&watch::Receiver<bool>> {
         match self {
-            State::Starting { done } | State::Draining { done } | State::Stopping { done } => {
+            State::Starting { done, .. } | State::Draining { done } | State::Stopping { done } => {
                 Some(done)
             }
             _ => None,
@@ -203,7 +243,62 @@ struct Inner {
     pins: usize,
     /// Reported reason of the stop `drain` arms.
     drain_reason: UnloadReason,
+    /// The previous start failure, for the deterministic rule; cleared when
+    /// a start succeeds.
+    prev_start: Option<PrevStart>,
 }
+
+/// What the deterministic rule keeps of the previous start failure.
+#[derive(Debug, Clone, Copy)]
+struct PrevStart {
+    signature: u64,
+    /// Failed within [`DETERMINISTIC_WINDOW`] of its spawn.
+    quick: bool,
+}
+
+/// One classified failed start attempt.
+struct AttemptFailure {
+    err: StartError,
+    cause: String,
+    signature: u64,
+    quick: bool,
+    /// Already recorded as the previous start failure (the first attempt of
+    /// a start whose retry was abandoned).
+    replay: bool,
+}
+
+impl AttemptFailure {
+    fn prev(&self) -> PrevStart {
+        PrevStart {
+            signature: self.signature,
+            quick: self.quick,
+        }
+    }
+
+    /// The deterministic rule: a direct `config_error`, or the same
+    /// signature as the previous start failure with both quick.
+    fn deterministic(&self, prev: Option<PrevStart>) -> bool {
+        if self.err.class == FailClass::ConfigError {
+            return true;
+        }
+        self.err.class != FailClass::Auth
+            && !self.replay
+            && self.quick
+            && prev.is_some_and(|p| p.quick && p.signature == self.signature)
+    }
+}
+
+/// Test hook replacing the `initialize` exchange of HTTP connections, called
+/// with the spawn count; lets paused-time tests script start outcomes.
+#[cfg(test)]
+type InitScript = Arc<
+    dyn Fn(
+            u64,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StartError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// One backend instance: at most one process at a time, started lazily and
 /// unloaded when idle.
@@ -220,6 +315,12 @@ pub struct Instance {
     tap: RwLock<Arc<DiagTap>>,
     spawn_hooks: Mutex<Vec<SpawnHook>>,
     lifecycle_hooks: Mutex<Vec<LifecycleHook>>,
+    /// Scrub context and salt for cause lines, built on first use.
+    scrub: OnceLock<(ScrubContext, Salt)>,
+    /// Stderr ring position when the current process was spawned.
+    proc_mark: AtomicU64,
+    #[cfg(test)]
+    script: Mutex<Option<InitScript>>,
 }
 
 /// Callback run each time an instance reaches `Running` on a new process,
@@ -269,11 +370,16 @@ impl Instance {
                 last_error: None,
                 pins: 0,
                 drain_reason: UnloadReason::Stop,
+                prev_start: None,
             }),
             counters: Arc::new(InstCounters::default()),
             tap: RwLock::new(DiagTap::disabled()),
             spawn_hooks: Mutex::new(Vec::new()),
             lifecycle_hooks: Mutex::new(Vec::new()),
+            scrub: OnceLock::new(),
+            proc_mark: AtomicU64::new(0),
+            #[cfg(test)]
+            script: Mutex::new(None),
         })
     }
 
@@ -472,6 +578,66 @@ impl Instance {
         lock(&self.inner).last_error.clone()
     }
 
+    /// The current failure (class, kind, scrubbed cause, time until the
+    /// next start) while the instance is `Failed`; `None` otherwise.
+    pub fn failure(&self) -> Option<FailureView> {
+        match &lock(&self.inner).state {
+            State::Failed(f) => Some(f.view(Instant::now())),
+            _ => None,
+        }
+    }
+
+    /// Starts the instance ahead of a call and waits until it runs. One
+    /// start attempt: a backoff is honoured (the refusal is returned), a
+    /// failure is returned and not retried here. A start under way is
+    /// joined; a running instance is left as it is. The spawn is reported
+    /// with `prewarm: true` and arms the idle timer like any other.
+    pub async fn prewarm(self: &Arc<Self>) -> Result<(), CallError> {
+        self.obtain(true).await.map(|_| ())
+    }
+
+    /// Unloads the instance when it is idle: `Running`, no call in flight
+    /// and no pending backend request, not pinned by a subscription. The
+    /// check and the move to `Draining` are one critical section, so a call
+    /// racing it either holds a guard (and nothing is unloaded) or waits for
+    /// the stop and starts a fresh process. Returns whether the unload began.
+    pub fn unload_if_idle(self: &Arc<Self>, reason: UnloadReason) -> bool {
+        let g = &mut *lock(&self.inner);
+        let State::Running { conn, .. } = &g.state else {
+            return false;
+        };
+        if g.in_flight != 0 || g.pins != 0 || conn.pending_len() != 0 {
+            return false;
+        }
+        self.begin_stop(g, reason);
+        true
+    }
+
+    /// Scrub context and salt for cause lines.
+    fn scrubber(&self) -> &(ScrubContext, Salt) {
+        self.scrub
+            .get_or_init(|| (scrub_context(&self.spec), Salt::ephemeral()))
+    }
+
+    /// The scrubbed cause line of a failure: the backend's stderr since
+    /// `mark` (stdio only), else `reason`.
+    fn cause_line(&self, mark: u64, reason: &str) -> String {
+        let lines = if self.spec.http.is_none() {
+            self.stderr.lines_since(mark)
+        } else {
+            Vec::new()
+        };
+        let raw = pick_cause(&lines, reason);
+        let (ctx, salt) = self.scrubber();
+        one_line(raw, ctx, salt)
+    }
+
+    /// Installs a scripted `initialize` outcome for HTTP specs (tests).
+    #[cfg(test)]
+    fn set_script(&self, script: InitScript) {
+        *lock(&self.script) = Some(script);
+    }
+
     /// Time left before the idle unload, when `Running` with nothing in
     /// flight.
     pub fn idle_remaining(&self) -> Option<Duration> {
@@ -507,7 +673,7 @@ impl Instance {
                 let done = {
                     let g = &mut *lock(&self.inner);
                     match &g.state {
-                        State::Stopped | State::Failed { .. } => return,
+                        State::Stopped | State::Failed(_) => return,
                         State::Running { .. } if g.in_flight == 0 => {
                             Some(self.begin_stop(g, reason))
                         }
@@ -517,7 +683,12 @@ impl Instance {
                             g.drain_reason = reason;
                             None
                         }
-                        s => s.done().cloned(),
+                        s => {
+                            // No transparent start retry for an instance
+                            // that is going away.
+                            s.cancel_start();
+                            s.done().cloned()
+                        }
                     }
                 };
                 match done {
@@ -540,31 +711,46 @@ impl Instance {
     /// Gets a running connection for one call, starting the backend if needed.
     /// The returned guard counts as in flight until dropped.
     pub async fn acquire(self: &Arc<Self>) -> Result<CallGuard, CallError> {
+        // `obtain(false)` always hands out a guard on success.
+        self.obtain(false)
+            .await?
+            .ok_or_else(|| CallError::Unavailable("no connection".into()))
+    }
+
+    /// [`acquire`](Self::acquire) (`prewarm == false`, returns a guard) or
+    /// [`prewarm`](Self::prewarm) (returns `None` once running).
+    async fn obtain(self: &Arc<Self>, prewarm: bool) -> Result<Option<CallGuard>, CallError> {
+        // Set once this caller began or joined a start: if that start
+        // fails, its failure is the answer, whatever wait the class has
+        // (`http_auth` has none), so one caller never starts twice.
+        let mut joined_start = false;
         loop {
             let mut done = {
                 let g = &mut *lock(&self.inner);
                 let next = match &g.state {
+                    State::Running { .. } if prewarm => return Ok(None),
                     State::Running { conn, .. } => {
                         let conn = conn.clone();
                         g.in_flight += 1;
                         g.idle_deadline = None;
                         self.counters.calls.fetch_add(1, Ordering::Relaxed);
-                        return Ok(CallGuard {
+                        return Ok(Some(CallGuard {
                             inst: self.clone(),
                             conn,
-                        });
+                        }));
                     }
-                    State::Failed { until, error } => {
+                    State::Failed(f) => {
                         let now = Instant::now();
-                        if now < *until {
+                        if joined_start {
+                            return Err(f.refusal(now));
+                        }
+                        if now < f.until {
+                            let err = f.refusal(now);
                             let tap = self.tap_ref();
                             if tap.enabled() {
                                 tap.on_backoff_rejected(&self.view_locked(g));
                             }
-                            return Err(CallError::Unavailable(format!(
-                                "{error}; retry in {} ms",
-                                (*until - now).as_millis()
-                            )));
+                            return Err(err);
                         }
                         Next::Start
                     }
@@ -573,16 +759,23 @@ impl Instance {
                 };
                 match next {
                     Next::Wait(rx) => {
-                        if matches!(g.state, State::Draining { .. } | State::Stopping { .. }) {
-                            let tap = self.tap_ref();
-                            if tap.enabled() {
-                                tap.on_race_unload("acquire", &self.view_locked(g));
+                        match g.state {
+                            State::Draining { .. } | State::Stopping { .. } => {
+                                let tap = self.tap_ref();
+                                if tap.enabled() {
+                                    tap.on_race_unload("acquire", &self.view_locked(g));
+                                }
                             }
+                            State::Starting { .. } => joined_start = true,
+                            _ => {}
                         }
                         rx
                     }
                     // Same critical section as the decision: one start only.
-                    Next::Start => self.begin_start(g),
+                    Next::Start => {
+                        joined_start = true;
+                        self.begin_start(g, prewarm)
+                    }
                 }
             };
             if done.wait_for(|d| *d).await.is_err() {
@@ -603,9 +796,14 @@ impl Instance {
             let mut done = {
                 let g = &mut *lock(&self.inner);
                 match &g.state {
-                    State::Stopped | State::Failed { .. } => return,
+                    State::Stopped | State::Failed(_) => return,
                     State::Running { .. } => self.begin_stop(g, reason),
-                    s => s.done().cloned().expect("transitional state"),
+                    s => {
+                        // A transparent start retry under way is abandoned:
+                        // the shutdown wins.
+                        s.cancel_start();
+                        s.done().cloned().expect("transitional state")
+                    }
                 }
             };
             if done.wait_for(|d| *d).await.is_err() {
@@ -619,32 +817,46 @@ impl Instance {
     fn abandon(&self, done: &watch::Receiver<bool>) {
         let g = &mut *lock(&self.inner);
         if g.state.done().is_some_and(|d| d.same_channel(done)) {
-            g.state = State::Failed {
+            const WHY: &str = "lifecycle task ended unexpectedly";
+            g.state = State::Failed(Box::new(Failure {
+                class: FailClass::InitError,
+                kind: kind::INIT_ERROR,
+                cause: WHY.into(),
                 until: Instant::now(),
-                error: "lifecycle task ended unexpectedly".into(),
-            };
+                signature: signature(FailClass::InitError, None, WHY),
+            }));
             self.trans(g, "abandoned");
         }
     }
 
-    fn begin_start(self: &Arc<Self>, g: &mut Inner) -> watch::Receiver<bool> {
+    fn begin_start(self: &Arc<Self>, g: &mut Inner, prewarm: bool) -> watch::Receiver<bool> {
         g.generation += 1;
         let generation = g.generation;
         let (tx, rx) = watch::channel(false);
-        g.state = State::Starting { done: rx.clone() };
-        self.trans(g, "call");
+        let (cancel, cancel_rx) = watch::channel(false);
+        g.state = State::Starting {
+            done: rx.clone(),
+            cancel: Arc::new(cancel),
+        };
+        self.trans(g, if prewarm { "prewarm" } else { "call" });
         self.counters.spawns.fetch_add(1, Ordering::Relaxed);
         self.counters.reset_phase();
-        tokio::spawn(self.clone().run_start(generation, tx));
+        tokio::spawn(self.clone().run_start(generation, tx, cancel_rx, prewarm));
         rx
     }
 
-    async fn run_start(self: Arc<Self>, generation: u64, done: watch::Sender<bool>) {
-        let t0 = Instant::now();
+    /// One spawn plus `initialize`, bounded by the start timeout.
+    async fn attempt(&self, generation: u64) -> Result<Arc<Conn>, StartError> {
         let tap = self.tap();
         let start = async {
             let conn = if self.spec.http.is_some() {
-                let c = HttpConn::new(&self.name, generation, &self.spec, self.events.clone())?;
+                let c = HttpConn::new(&self.name, generation, &self.spec, self.events.clone())
+                    .map_err(|e| {
+                        // An unusable header in the configuration: retrying
+                        // cannot help.
+                        StartError::new(FailClass::ConfigError, kind::INIT_ERROR, e.clone())
+                            .reason(e)
+                    })?;
                 c.set_diag(tap.clone());
                 Conn::Http(c)
             } else {
@@ -666,44 +878,181 @@ impl Instance {
                                 tap.on_spawn_failed(e.kind(), shim, v);
                             });
                         }
-                        return Err(format!("spawn failed: {e}"));
+                        return Err(self.spawn_error(&e));
                     }
                 }
             };
             let conn = Arc::new(conn);
-            if let Err(e) = conn.initialize().await {
+            #[cfg(test)]
+            {
+                let script = lock(&self.script).clone();
+                if let Some(script) = script {
+                    script(self.counters.spawns.load(Ordering::Relaxed)).await?;
+                    return Ok(conn);
+                }
+            }
+            if let Err(mut e) = conn.initialize().await {
                 // The process went away before answering: an exit, not a
                 // timeout or a protocol error.
                 if let Conn::Stdio(c) = &*conn {
-                    if tap.enabled() && *c.closed().borrow() {
+                    if *c.closed().borrow() {
                         let exit = c.exit_info_wait(EXIT_DRAIN * 3).await;
-                        let ev = ExitView {
-                            code: exit.and_then(|x| x.code),
-                            signal: exit.and_then(|x| x.signal),
-                        };
-                        self.view_for(Some(&conn), Some("starting"), |v| {
-                            self.with_stderr(|s| tap.on_exit(ev, v, Some(s)));
-                        });
+                        // Let stderr drain so the cause line is complete.
+                        c.stderr_drained(EXIT_DRAIN).await;
+                        if e.class == FailClass::StartExit {
+                            e.exit_code = exit.and_then(|x| x.code);
+                            if let Some(x) = exit {
+                                e.reason = Some(x.describe());
+                            }
+                        }
+                        if tap.enabled() {
+                            let ev = ExitView {
+                                code: exit.and_then(|x| x.code),
+                                signal: exit.and_then(|x| x.signal),
+                            };
+                            self.view_for(Some(&conn), Some("starting"), |v| {
+                                self.with_stderr(|s| tap.on_exit(ev, v, Some(s)));
+                            });
+                        }
                     }
                 }
                 return Err(e);
             }
-            Ok::<_, String>(conn)
+            Ok::<_, StartError>(conn)
         };
-        let res = match tokio::time::timeout(self.spec.start_timeout, start).await {
+        match tokio::time::timeout(self.spec.start_timeout, start).await {
             Ok(r) => r,
             Err(_) => {
+                let phase = self.counters.phase();
                 if tap.enabled() && self.spec.http.is_none() {
-                    let phase = self.counters.phase();
                     self.view_for(None, Some("starting"), |v| {
                         self.with_stderr(|s| tap.on_init_timeout(phase, v, Some(s)));
                     });
                 }
-                Err(format!(
-                    "start timed out after {} ms",
-                    self.spec.start_timeout.as_millis()
-                ))
+                let silent =
+                    self.spec.http.is_none() && matches!(phase, Phase::Spawned | Phase::InitSent);
+                let (k, reason) = if silent {
+                    (kind::INIT_NO_OUTPUT, "no output before the start timeout")
+                } else {
+                    (
+                        kind::INIT_TIMEOUT,
+                        "no initialize answer before the start timeout",
+                    )
+                };
+                Err(StartError::new(
+                    FailClass::StartTimeout,
+                    k,
+                    format!(
+                        "start timed out after {} ms",
+                        self.spec.start_timeout.as_millis()
+                    ),
+                )
+                .reason(reason))
             }
+        }
+    }
+
+    /// Classifies a failed spawn: a missing or non-executable program is a
+    /// `config_error` at once.
+    fn spawn_error(&self, e: &std::io::Error) -> StartError {
+        let base = launcher_basename(&self.spec.command);
+        let (class, reason) = match e.kind() {
+            std::io::ErrorKind::NotFound => (
+                FailClass::ConfigError,
+                format!("program not found: {}", base.as_str()),
+            ),
+            std::io::ErrorKind::PermissionDenied => (
+                FailClass::ConfigError,
+                format!("program not executable: {}", base.as_str()),
+            ),
+            k => (FailClass::SpawnFailed, format!("spawn failed: {k}")),
+        };
+        StartError::new(class, kind::SPAWN_FAILED, format!("spawn failed: {e}")).reason(reason)
+    }
+
+    /// Classifies one failed attempt started at `t0` with stderr at `mark`.
+    fn attempt_failure(&self, err: StartError, mark: u64, t0: Instant) -> AttemptFailure {
+        let reason = err.reason.clone().unwrap_or_else(|| err.message.clone());
+        let cause = self.cause_line(mark, &reason);
+        AttemptFailure {
+            signature: signature(err.class, err.exit_code, &cause),
+            quick: t0.elapsed() < DETERMINISTIC_WINDOW,
+            err,
+            cause,
+            replay: false,
+        }
+    }
+
+    async fn run_start(
+        self: Arc<Self>,
+        mut generation: u64,
+        done: watch::Sender<bool>,
+        mut cancel: watch::Receiver<bool>,
+        prewarm: bool,
+    ) {
+        let t0 = Instant::now();
+        // The first attempt's failure while its transparent retry runs.
+        let mut first: Option<AttemptFailure> = None;
+        let res: Result<Arc<Conn>, AttemptFailure> = loop {
+            let mark = self.stderr.total();
+            self.proc_mark.store(mark, Ordering::Relaxed);
+            let a0 = Instant::now();
+            let out = if first.is_some() {
+                // A shutdown during the retry wins (also when the sender
+                // is gone: the state left `Starting`).
+                tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|c| *c) => None,
+                    r = self.attempt(generation) => Some(r),
+                }
+            } else {
+                Some(self.attempt(generation).await)
+            };
+            let err = match out {
+                Some(Ok(conn)) => break Ok(conn),
+                Some(Err(e)) => e,
+                None => break Err(first.take().expect("retry under way")),
+            };
+            let failed = self.attempt_failure(err, mark, a0);
+            if first.is_some() {
+                break Err(failed);
+            }
+            // The transparent retry: a first failed start (failures was 0)
+            // that timed out, exited or failed its handshake, unless it is
+            // already deterministic or a shutdown asked to stop.
+            let retry = {
+                let g = &mut *lock(&self.inner);
+                let current =
+                    g.generation == generation && matches!(g.state, State::Starting { .. });
+                let ok = current
+                    && !*cancel.borrow()
+                    && failed.err.class.retried_once()
+                    && g.failures == 0
+                    && !failed.deterministic(g.prev_start);
+                if ok {
+                    g.prev_start = Some(failed.prev());
+                    g.last_error = Some(failed.err.message.clone());
+                    // Every spawn gets its own generation.
+                    g.generation += 1;
+                    generation = g.generation;
+                    self.counters.spawns.fetch_add(1, Ordering::Relaxed);
+                    self.counters.reset_phase();
+                    self.trans(g, "start_retry");
+                }
+                ok
+            };
+            if !retry {
+                break Err(failed);
+            }
+            tracing::info!(
+                server = %self.name,
+                class = failed.err.class.as_str(),
+                "backend start failed, retrying once"
+            );
+            first = Some(AttemptFailure {
+                replay: true,
+                ..failed
+            });
         };
         let mut spawned = None;
         let leftover = {
@@ -716,6 +1065,7 @@ impl Instance {
                         conn: conn.clone(),
                         idle: idle.clone(),
                     };
+                    g.prev_start = None;
                     self.trans(g, "started");
                     let weak = Arc::downgrade(&self);
                     tokio::spawn(monitor(weak.clone(), generation, conn.closed()));
@@ -729,16 +1079,33 @@ impl Instance {
                     None
                 }
                 Ok(conn) => Some(conn),
-                Err(error) => {
-                    g.failures += 1;
-                    let wait = self.tuning.backoff(g.failures);
-                    tracing::warn!(server = %self.name, %error, backoff_ms = wait.as_millis() as u64, "backend start failed");
-                    g.last_error = Some(error.clone());
+                Err(failed) => {
+                    let class = if failed.deterministic(g.prev_start) {
+                        FailClass::ConfigError
+                    } else {
+                        failed.err.class
+                    };
+                    let out = start_outcome(&self.tuning, g.failures, class);
+                    g.failures = out.failures;
+                    if !failed.replay && failed.err.class != FailClass::Auth {
+                        g.prev_start = Some(failed.prev());
+                    }
+                    tracing::warn!(
+                        server = %self.name,
+                        error = %failed.err.message,
+                        class = class.as_str(),
+                        backoff_ms = out.wait.as_millis() as u64,
+                        "backend start failed"
+                    );
+                    g.last_error = Some(failed.err.message);
                     if current {
-                        g.state = State::Failed {
-                            until: Instant::now() + wait,
-                            error,
-                        };
+                        g.state = State::Failed(Box::new(Failure {
+                            class,
+                            kind: failed.err.kind,
+                            cause: failed.cause,
+                            until: Instant::now() + out.wait,
+                            signature: failed.signature,
+                        }));
                         self.trans(g, "start_failed");
                     } else {
                         self.counters
@@ -756,6 +1123,7 @@ impl Instance {
             self.emit(LifecycleEvent::Spawned {
                 generation,
                 startup: t0.elapsed(),
+                prewarm,
             });
             let hooks = lock(&self.spawn_hooks).clone();
             for hook in hooks {
@@ -857,6 +1225,14 @@ impl Instance {
 
     fn on_closed(self: &Arc<Self>, generation: u64, exit: Option<ExitInfo>) {
         let eager;
+        // Built before taking the lock (scrubbing allocates); dropped when
+        // the event turns out to be stale.
+        let reason = match (exit, self.spec.http.is_some()) {
+            (_, true) => "upstream connection lost".to_owned(),
+            (Some(e), false) => e.describe(),
+            (None, false) => "backend exited unexpectedly".to_owned(),
+        };
+        let cause = self.cause_line(self.proc_mark.load(Ordering::Relaxed), &reason);
         let conn = {
             let g = &mut *lock(&self.inner);
             if g.generation != generation || !matches!(g.state, State::Running { .. }) {
@@ -870,19 +1246,24 @@ impl Instance {
             if conn.started().elapsed() >= self.tuning.healthy_reset {
                 g.failures = 0;
             }
-            g.failures += 1;
-            let wait = self.tuning.backoff(g.failures);
+            // First crash after a healthy run: no wait; repeated: backoff.
+            let out = crash_outcome(&self.tuning, g.failures);
+            g.failures = out.failures;
+            let wait = out.wait;
             g.idle_deadline = None;
             g.drain = false;
             let error = exit.map_or_else(
                 || "backend exited unexpectedly".to_owned(),
                 |e| e.describe(),
             );
-            g.last_error = Some(error.clone());
-            g.state = State::Failed {
+            g.last_error = Some(error);
+            g.state = State::Failed(Box::new(Failure {
+                class: FailClass::Crash,
+                kind: kind::EXIT_UNEXPECTED,
+                signature: signature(FailClass::Crash, exit.and_then(|e| e.code), &cause),
+                cause,
                 until: Instant::now() + wait,
-                error,
-            };
+            }));
             self.trans(g, "crash");
             tracing::warn!(server = %self.name, pid = ?conn.pid(), backoff_ms = wait.as_millis() as u64, "backend crashed");
             eager = self.keeps_alive(g);
@@ -934,7 +1315,9 @@ impl Instance {
 
 /// Restarts a crashed instance that holds subscriptions (keep-alive), after
 /// each backoff, until it runs again or nothing pins it any more. The spawn
-/// hooks then replay the subscriptions.
+/// hooks then replay the subscriptions. In `http_auth` (no wait of its own)
+/// and `config_error` it waits at least `backoff_max` between attempts so it
+/// cannot spin.
 async fn respawn_pinned(inst: Weak<Instance>) {
     loop {
         let wait = {
@@ -944,7 +1327,14 @@ async fn respawn_pinned(inst: Weak<Instance>) {
                 return;
             }
             match &g.state {
-                State::Failed { until, .. } => until.saturating_duration_since(Instant::now()),
+                State::Failed(f) => {
+                    let left = f.until.saturating_duration_since(Instant::now());
+                    if matches!(f.class, FailClass::Auth | FailClass::ConfigError) {
+                        left.max(i.tuning.backoff_max)
+                    } else {
+                        left
+                    }
+                }
                 State::Stopped => Duration::ZERO,
                 // Running, or a start / stop is under way.
                 _ => return,
@@ -1048,6 +1438,8 @@ impl Drop for CallGuard {
 
 #[cfg(test)]
 mod tests {
+    use super::super::failure::CONFIG_RECHECK;
+    use super::super::NoEvents;
     use super::*;
 
     #[test]
@@ -1058,24 +1450,526 @@ mod tests {
         assert_eq!(t.backoff(u32::MAX), Duration::from_secs(60));
     }
 
-    /// A missing program fails the start, enters Failed with backoff, fails
-    /// fast during the backoff and retries after it. Runs with paused time
-    /// (no real process I/O is awaited).
+    /// Scripted outcome of one start attempt (paused-time tests).
+    #[derive(Clone)]
+    enum Step {
+        Ok,
+        Fail(StartError),
+        /// Never answers (the start timeout decides).
+        Hang,
+        /// Fails after this long (outside the deterministic window).
+        SlowFail(Duration, StartError),
+    }
+
+    const START: Duration = Duration::from_secs(20);
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn tuning() -> Tuning {
+        Tuning {
+            backoff_max: Duration::from_secs(5),
+            ..Tuning::default()
+        }
+    }
+
+    /// An HTTP instance whose `initialize` is replaced by `steps(spawn)`;
+    /// no network traffic happens.
+    fn scripted(steps: impl Fn(u64) -> Step + Send + Sync + 'static) -> Arc<Instance> {
+        let spec = BackendSpec::http("http://127.0.0.1:9/mcp")
+            .start_timeout(START)
+            .idle_ttl(HOUR);
+        let inst = Instance::with_tuning("t", spec, Arc::new(NoEvents), tuning());
+        let steps = Arc::new(steps);
+        inst.set_script(Arc::new(move |n| {
+            let step = steps(n);
+            Box::pin(async move {
+                match step {
+                    Step::Ok => Ok(()),
+                    Step::Fail(e) => Err(e),
+                    Step::Hang => {
+                        tokio::time::sleep(HOUR * 10).await;
+                        Ok(())
+                    }
+                    Step::SlowFail(d, e) => {
+                        tokio::time::sleep(d).await;
+                        Err(e)
+                    }
+                }
+            })
+        }));
+        inst
+    }
+
+    fn exit_err() -> StartError {
+        StartError::new(
+            FailClass::StartExit,
+            kind::EXIT_UNEXPECTED,
+            "backend connection closed",
+        )
+        .reason("Error: Cannot find module 'example-missing'")
+    }
+
+    fn http_err() -> StartError {
+        StartError::new(
+            FailClass::Http,
+            kind::CONNECT_FAILED,
+            "backend unavailable: upstream connection failed",
+        )
+        .reason("upstream connection failed")
+    }
+
+    fn auth_err() -> StartError {
+        StartError::new(
+            FailClass::Auth,
+            kind::HTTP_AUTH,
+            "backend unavailable: upstream rejected the request (HTTP 401/403)",
+        )
+        .reason("upstream answered HTTP 401")
+    }
+
+    /// Spawned events seen, as `(generation, prewarm)`.
+    fn spawned_events(inst: &Arc<Instance>) -> Arc<Mutex<Vec<(u64, bool)>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        inst.on_lifecycle(move |ev| {
+            if let LifecycleEvent::Spawned {
+                generation,
+                prewarm,
+                ..
+            } = ev
+            {
+                lock(&s).push((*generation, *prewarm));
+            }
+        });
+        seen
+    }
+
+    /// Makes the running HTTP connection report itself closed (a crash) and
+    /// waits until the monitor moved the instance to `Failed`.
+    async fn crash(inst: &Arc<Instance>) {
+        let conn = inst.running_conn().expect("running");
+        let Conn::Http(c) = &*conn else {
+            panic!("http conn")
+        };
+        c.mark_closed();
+        settle(inst, StateKind::Failed).await;
+    }
+
+    async fn settle(inst: &Arc<Instance>, want: StateKind) {
+        for _ in 0..200 {
+            if inst.state() == want {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("state {:?}, wanted {want:?}", inst.state());
+    }
+
+    fn view(inst: &Instance) -> FailureView {
+        inst.failure().expect("failed")
+    }
+
+    fn signature_of(inst: &Instance) -> u64 {
+        match &lock(&inst.inner).state {
+            State::Failed(f) => f.signature,
+            _ => panic!("not failed"),
+        }
+    }
+
+    /// Row 1 and 2: the first crash after a healthy run restarts at once; a
+    /// repeated crash backs off by `backoff(failures - 1)`; a run longer
+    /// than `healthy_reset` resets the count.
     #[tokio::test(start_paused = true)]
-    async fn start_failure_backs_off() {
-        let spec = BackendSpec::new("mcpdoze-test-no-such-program-xyz", Vec::<String>::new());
-        let inst = Instance::new("missing", spec, Arc::new(super::super::NoEvents));
-        let e = inst.acquire().await.unwrap_err();
-        assert!(matches!(e, CallError::Unavailable(_)), "{e:?}");
-        assert_eq!(inst.state(), StateKind::Failed);
+    async fn crash_first_restarts_at_once_repeated_backs_off() {
+        let inst = scripted(|_| Step::Ok);
+        drop(inst.acquire().await.unwrap());
+        crash(&inst).await;
         assert_eq!(inst.failures(), 1);
-        assert_eq!(inst.spawn_count(), 1);
-        // Within the backoff: fails fast without spawning.
+        let v = view(&inst);
+        assert_eq!(v.class, FailClass::Crash);
+        assert_eq!(v.kind, kind::EXIT_UNEXPECTED);
+        assert_eq!(v.cause, "upstream connection lost");
+        assert_eq!(v.retry_in, Some(Duration::ZERO));
+        // The next call restarts at once.
+        drop(inst.acquire().await.unwrap());
+        assert_eq!(inst.spawn_count(), 2);
+
+        // Second crash soon after: backoff(1) = 1 s, refused meanwhile.
+        crash(&inst).await;
+        assert_eq!(inst.failures(), 2);
+        assert_eq!(view(&inst).retry_in, Some(Duration::from_secs(1)));
+        let e = inst.acquire().await.unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "backend unavailable: exit_unexpected: upstream connection lost; retry in 1 s"
+        );
+        assert_eq!(inst.spawn_count(), 2);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(inst.acquire().await.unwrap());
+        assert_eq!(inst.spawn_count(), 3);
+
+        // Third crash: backoff(2) = 2 s.
+        crash(&inst).await;
+        assert_eq!(inst.failures(), 3);
+        assert_eq!(view(&inst).retry_in, Some(Duration::from_secs(2)));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        drop(inst.acquire().await.unwrap());
+
+        // A healthy run resets the count: zero wait again.
+        tokio::time::advance(tuning().healthy_reset).await;
+        crash(&inst).await;
+        assert_eq!(inst.failures(), 1);
+        assert_eq!(view(&inst).retry_in, Some(Duration::ZERO));
+        assert!(signature_of(&inst) != 0);
+    }
+
+    /// Row 3: `Http` (no transparent retry) backs off by `backoff(failures)`
+    /// with the 5.3 text; calls in the backoff fail fast.
+    #[tokio::test(start_paused = true)]
+    async fn http_failure_backs_off_as_before() {
+        let inst = scripted(|_| Step::SlowFail(Duration::from_secs(11), http_err()));
+        let e = inst.acquire().await.unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "backend unavailable: connect_failed: upstream connection failed; retry in 1 s"
+        );
+        assert_eq!((inst.spawn_count(), inst.failures()), (1, 1));
+        assert_eq!(view(&inst).class, FailClass::Http);
         assert!(inst.acquire().await.is_err());
-        assert_eq!(inst.spawn_count(), 1);
-        tokio::time::advance(Duration::from_millis(1100)).await;
+        assert_eq!(inst.spawn_count(), 1, "fail fast in the backoff");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let e = inst.acquire().await.unwrap_err().to_string();
+        assert!(e.ends_with("; retry in 2 s"), "{e}");
+        assert_eq!((inst.spawn_count(), inst.failures()), (2, 2));
+    }
+
+    /// Row 3 for the retried classes: the first failed start is retried once
+    /// (callers see one start, at most twice the start timeout); later ones
+    /// back off by `backoff(failures)`. Slow failures are not deterministic.
+    #[tokio::test(start_paused = true)]
+    async fn start_timeout_retries_once_then_backs_off() {
+        let spec = BackendSpec::http("http://127.0.0.1:9/mcp")
+            .start_timeout(Duration::from_secs(11))
+            .idle_ttl(HOUR);
+        let inst = Instance::with_tuning("t", spec, Arc::new(NoEvents), tuning());
+        inst.set_script(Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(HOUR).await;
+                Ok(())
+            })
+        }));
+        let t0 = Instant::now();
+        let e = inst.acquire().await.unwrap_err().to_string();
+        assert_eq!(t0.elapsed(), Duration::from_secs(22), "two attempts");
+        assert_eq!(
+            e,
+            "backend unavailable: init_timeout: no initialize answer before the start timeout; \
+             retry in 1 s"
+        );
+        assert_eq!((inst.spawn_count(), inst.failures()), (2, 1));
+        assert_eq!(view(&inst).class, FailClass::StartTimeout);
+        assert_eq!(
+            inst.last_error().as_deref(),
+            Some("start timed out after 11000 ms")
+        );
+        // failures > 0: no second transparent retry.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let t1 = Instant::now();
+        let e = inst.acquire().await.unwrap_err().to_string();
+        assert_eq!(t1.elapsed(), Duration::from_secs(11), "one attempt");
+        assert!(e.ends_with("; retry in 2 s"), "{e}");
+        assert_eq!((inst.spawn_count(), inst.failures()), (3, 2));
+    }
+
+    /// Row 3, `InitError` and `StartExit` slow failures: same table entry.
+    #[tokio::test(start_paused = true)]
+    async fn init_error_and_start_exit_back_off_after_the_retry() {
+        for err in [
+            StartError::new(FailClass::InitError, kind::INIT_ERROR, "initialize failed")
+                .reason("initialize failed: bad"),
+            exit_err(),
+        ] {
+            let class = err.class;
+            let inst = scripted(move |_| Step::SlowFail(Duration::from_secs(11), err.clone()));
+            assert!(inst.acquire().await.is_err());
+            assert_eq!((inst.spawn_count(), inst.failures()), (2, 1), "{class}");
+            let v = view(&inst);
+            assert_eq!(v.class, class);
+            assert_eq!(v.retry_in, Some(Duration::from_secs(1)));
+        }
+    }
+
+    /// The transparent retry: a first failed start is retried inside the
+    /// same `Starting`; every waiter sees one start and one `Spawned` event,
+    /// and the retry has its own generation.
+    #[tokio::test(start_paused = true)]
+    async fn first_failed_start_is_retried_transparently() {
+        let inst = scripted(|n| {
+            if n == 1 {
+                Step::Fail(exit_err())
+            } else {
+                Step::Ok
+            }
+        });
+        let seen = spawned_events(&inst);
+        let calls: Vec<_> = (0..3)
+            .map(|_| {
+                let i = inst.clone();
+                tokio::spawn(async move { i.acquire().await.map(|g| g.conn().generation()) })
+            })
+            .collect();
+        for c in calls {
+            assert_eq!(c.await.unwrap().unwrap(), 2);
+        }
+        assert_eq!(inst.spawn_count(), 2);
+        assert_eq!(inst.failures(), 0);
+        assert_eq!(*lock(&seen), vec![(2, false)]);
+        assert_eq!(inst.state(), StateKind::Running);
+    }
+
+    /// Row 5 and the deterministic rule: the same quick failure twice is
+    /// `config_error` on the first call (retry included), re-checked every
+    /// 30 s without a retry, failures held.
+    #[tokio::test(start_paused = true)]
+    async fn same_quick_failure_twice_is_config_error() {
+        let inst = scripted(|_| Step::Fail(exit_err()));
+        let e = inst.acquire().await.unwrap_err();
+        assert!(matches!(e, CallError::Refused(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "backend cannot start (config_error): Error: Cannot find module 'example-missing'; \
+             next attempt in 30 s, or fix the server and run \"mcpdoze reload\""
+        );
+        assert_eq!((inst.spawn_count(), inst.failures()), (2, 0));
+        let v = view(&inst);
+        assert_eq!(v.class, FailClass::ConfigError);
+        assert_eq!(v.kind, kind::EXIT_UNEXPECTED);
+        assert_eq!(v.retry_in, Some(CONFIG_RECHECK));
+        // Within the re-check: nothing is spawned.
+        tokio::time::advance(Duration::from_secs(29)).await;
         assert!(inst.acquire().await.is_err());
         assert_eq!(inst.spawn_count(), 2);
-        assert_eq!(inst.failures(), 2);
+        // The re-check: one spawn (no retry, it is already deterministic).
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            inst.acquire().await.unwrap_err(),
+            CallError::Refused(_)
+        ));
+        assert_eq!((inst.spawn_count(), inst.failures()), (3, 0));
+        assert_eq!(view(&inst).class, FailClass::ConfigError);
+    }
+
+    /// Different signatures are not promoted.
+    #[tokio::test(start_paused = true)]
+    async fn different_failures_are_not_config_error() {
+        let inst = scripted(|n| {
+            Step::Fail(if n % 2 == 1 {
+                exit_err()
+            } else {
+                StartError::new(FailClass::InitError, kind::INIT_ERROR, "x").reason("other")
+            })
+        });
+        assert!(matches!(
+            inst.acquire().await.unwrap_err(),
+            CallError::Unavailable(_)
+        ));
+        assert_eq!((inst.spawn_count(), inst.failures()), (2, 1));
+        assert_eq!(view(&inst).class, FailClass::InitError);
+    }
+
+    /// A program that does not exist is `config_error` at once (no retry).
+    #[tokio::test(start_paused = true)]
+    async fn missing_program_is_config_error_at_once() {
+        let spec = BackendSpec::new("mcpdoze-test-no-such-program-xyz", Vec::<String>::new());
+        let inst = Instance::new("missing", spec, Arc::new(NoEvents));
+        let e = inst.acquire().await.unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "backend cannot start (config_error): program not found: \
+             mcpdoze-test-no-such-program-xyz; next attempt in 30 s, or fix the server and \
+             run \"mcpdoze reload\""
+        );
+        assert_eq!(inst.state(), StateKind::Failed);
+        assert_eq!((inst.spawn_count(), inst.failures()), (1, 0));
+        assert!(inst.last_error().unwrap().starts_with("spawn failed: "));
+        // Within the re-check: fails fast without spawning.
+        assert!(inst.acquire().await.is_err());
+        assert_eq!(inst.spawn_count(), 1);
+        tokio::time::advance(CONFIG_RECHECK).await;
+        assert!(inst.acquire().await.is_err());
+        assert_eq!((inst.spawn_count(), inst.failures()), (2, 0));
+    }
+
+    /// Row 4: `http_auth` never backs off and leaves `failures` alone; each
+    /// call starts once; success on the very next call once fixed.
+    #[tokio::test(start_paused = true)]
+    async fn auth_failure_has_no_backoff() {
+        let inst = scripted(|n| {
+            if n <= 2 {
+                Step::Fail(auth_err())
+            } else {
+                Step::Ok
+            }
+        });
+        let e = inst.acquire().await.unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "backend authentication failed (http_auth): upstream answered HTTP 401; \
+             update the credential and call again"
+        );
+        assert_eq!((inst.spawn_count(), inst.failures()), (1, 0), "no retry");
+        let v = view(&inst);
+        assert_eq!(v.class, FailClass::Auth);
+        assert_eq!(v.retry_in, None);
+        assert!(inst.acquire().await.is_err());
+        assert_eq!(inst.spawn_count(), 2, "every call tries again");
+        drop(inst.acquire().await.unwrap());
+        assert_eq!((inst.spawn_count(), inst.failures()), (3, 0));
+    }
+
+    /// A shutdown during the transparent retry wins: it returns at once and
+    /// the waiting caller gets the first failure.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_the_retry_wins() {
+        let inst = scripted(|n| {
+            if n == 1 {
+                Step::Fail(exit_err())
+            } else {
+                Step::Hang
+            }
+        });
+        let caller = {
+            let i = inst.clone();
+            tokio::spawn(async move { i.acquire().await })
+        };
+        while inst.spawn_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(inst.state(), StateKind::Starting);
+        let t0 = Instant::now();
+        inst.shutdown().await;
+        assert!(t0.elapsed() < START, "shutdown waited for the retry");
+        assert_eq!(inst.state(), StateKind::Failed);
+        let e = caller.await.unwrap().unwrap_err().to_string();
+        assert!(e.contains("exit_unexpected"), "{e}");
+        assert_eq!(inst.spawn_count(), 2);
+    }
+
+    /// A shutdown before the first attempt ends prevents the retry.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_the_first_attempt_prevents_the_retry() {
+        let inst = scripted(|_| Step::SlowFail(Duration::from_secs(1), exit_err()));
+        let caller = {
+            let i = inst.clone();
+            tokio::spawn(async move { i.acquire().await })
+        };
+        while inst.state() != StateKind::Starting {
+            tokio::task::yield_now().await;
+        }
+        inst.shutdown().await;
+        assert!(caller.await.unwrap().is_err());
+        assert_eq!(inst.spawn_count(), 1);
+        assert_eq!(inst.state(), StateKind::Failed);
+    }
+
+    /// `unload_if_idle` never unloads with a call in flight or a pin; an
+    /// idle unload for memory is not a failure.
+    #[tokio::test(start_paused = true)]
+    async fn unload_if_idle_respects_calls_and_pins() {
+        let inst = scripted(|_| Step::Ok);
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let r = reasons.clone();
+        inst.on_lifecycle(move |ev| {
+            if let LifecycleEvent::Unloaded { reason, .. } = ev {
+                lock(&r).push(*reason);
+            }
+        });
+        assert!(!inst.unload_if_idle(UnloadReason::Memory), "stopped");
+        let guard = inst.acquire().await.unwrap();
+        assert!(!inst.unload_if_idle(UnloadReason::Memory), "call in flight");
+        assert_eq!(inst.state(), StateKind::Running);
+        drop(guard);
+        inst.pin();
+        assert!(!inst.unload_if_idle(UnloadReason::Memory), "pinned");
+        inst.unpin();
+        assert!(inst.unload_if_idle(UnloadReason::Memory));
+        settle(&inst, StateKind::Stopped).await;
+        assert_eq!(*lock(&reasons), vec![UnloadReason::Memory]);
+        assert_eq!(inst.failures(), 0);
+        assert!(inst.failure().is_none());
+        // The next call starts at once.
+        drop(inst.acquire().await.unwrap());
+        assert_eq!(inst.spawn_count(), 2);
+    }
+
+    /// A call racing `unload_if_idle` either keeps the process (it holds a
+    /// guard first) or waits for the stop and gets a fresh one.
+    #[tokio::test(start_paused = true)]
+    async fn call_racing_a_memory_unload_gets_a_fresh_process() {
+        let inst = scripted(|_| Step::Ok);
+        drop(inst.acquire().await.unwrap());
+        assert!(inst.unload_if_idle(UnloadReason::Memory));
+        let g = inst.acquire().await.unwrap();
+        assert_eq!(g.conn().generation(), 2);
+        assert_eq!(inst.spawn_count(), 2);
+    }
+
+    /// `prewarm` starts without a call (reported as such), joins nothing
+    /// when running, and honours a backoff.
+    #[tokio::test(start_paused = true)]
+    async fn prewarm_is_one_start_attempt() {
+        let inst = scripted(|n| {
+            if n == 2 {
+                Step::SlowFail(Duration::from_secs(11), http_err())
+            } else {
+                Step::Ok
+            }
+        });
+        let seen = spawned_events(&inst);
+        inst.prewarm().await.unwrap();
+        assert_eq!(inst.state(), StateKind::Running);
+        assert_eq!(inst.in_flight(), 0);
+        assert_eq!(inst.calls(), 0);
+        assert!(inst.idle_remaining().is_some(), "idle timer armed");
+        inst.prewarm().await.unwrap();
+        assert_eq!(inst.spawn_count(), 1, "running: nothing to do");
+        assert_eq!(*lock(&seen), vec![(1, true)]);
+        inst.shutdown().await;
+        // A failed prewarm is returned, and the backoff is honoured.
+        assert!(inst.prewarm().await.is_err());
+        assert_eq!(inst.spawn_count(), 2);
+        assert!(inst.prewarm().await.is_err());
+        assert_eq!(inst.spawn_count(), 2, "backoff honoured");
+    }
+
+    /// A pinned instance in `http_auth` (no wait of its own) respawns at
+    /// most every `backoff_max`, never spinning.
+    #[tokio::test(start_paused = true)]
+    async fn pinned_respawn_in_auth_waits_backoff_max() {
+        let inst = scripted(|n| {
+            if n == 1 {
+                Step::Ok
+            } else {
+                Step::Fail(auth_err())
+            }
+        });
+        drop(inst.acquire().await.unwrap());
+        inst.pin();
+        crash(&inst).await;
+        // The first crash respawns at once; that start fails with http_auth.
+        for _ in 0..200 {
+            if inst.spawn_count() == 2 && inst.failure().is_some_and(|f| f.class == FailClass::Auth)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(inst.spawn_count(), 2);
+        tokio::time::sleep(tuning().backoff_max - Duration::from_millis(500)).await;
+        assert_eq!(inst.spawn_count(), 2, "waits backoff_max");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(inst.spawn_count(), 3);
+        tokio::time::sleep(tuning().backoff_max * 2).await;
+        assert!(inst.spawn_count() <= 5, "spins: {}", inst.spawn_count());
+        inst.unpin();
     }
 }
