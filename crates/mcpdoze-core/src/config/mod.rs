@@ -95,6 +95,9 @@ pub struct Config {
     /// Failure diagnostics (`docs/DEBUG.md`); off by default.
     #[serde(default)]
     pub debug: DebugConfig,
+    /// Global `[optimize]` table (`docs/OPTIMIZE.md`); defaults change nothing.
+    #[serde(default)]
+    pub optimize: GlobalOptimizeConfig,
 }
 
 /// `[stats]`: the append-only usage log (`docs/STATS.md`).
@@ -192,6 +195,11 @@ pub struct BrokerConfig {
         deserialize_with = "de_duration"
     )]
     pub session_idle_timeout: Duration,
+    /// Memory budget over all running backends, in MB (private memory). `0`
+    /// = off; otherwise at least [`MIN_MEMORY_BUDGET_MB`]. Idle instances
+    /// are unloaded to stay under it.
+    #[serde(default)]
+    pub memory_budget_mb: u64,
 }
 
 impl Default for BrokerConfig {
@@ -209,8 +217,36 @@ impl Default for BrokerConfig {
             catalog_max_age: None,
             client_request_timeout: default_client_request_timeout(),
             session_idle_timeout: default_session_idle_timeout(),
+            memory_budget_mb: 0,
         }
     }
+}
+
+/// Smallest accepted non-zero `broker.memory_budget_mb`.
+pub const MIN_MEMORY_BUDGET_MB: u64 = 64;
+/// Smallest accepted `memory_limit_mb` of a server.
+pub const MIN_MEMORY_LIMIT_MB: u64 = 16;
+/// Shortest accepted per-server `start_timeout`.
+pub const MIN_START_TIMEOUT: Duration = Duration::from_secs(1);
+/// Longest accepted per-server `start_timeout`.
+pub const MAX_START_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// `prewarm` of a server: when its shared instance is started ahead of a
+/// call (`docs/CONFIGURATION.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Prewarm {
+    /// No prewarm (default).
+    #[default]
+    Off,
+    /// Start the shared instance when the server is registered.
+    Startup,
+    /// Start it when a session (or a stateless client) first appears.
+    Session,
+}
+
+fn is_default_prewarm(p: &Prewarm) -> bool {
+    *p == Prewarm::Off
 }
 
 fn default_bind() -> String {
@@ -366,6 +402,38 @@ pub struct ServerConfig {
     /// backend tool name. Like `optimize`, never part of the registration.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, ToolOptConfig>,
+    /// Longest a backend start (spawn to `initialize`) may take for this
+    /// server; `[broker] start_timeout` when unset. Alias `init_timeout`.
+    /// Between 1 s and 10 min. Changing it never unloads the backend.
+    #[serde(
+        default,
+        alias = "init_timeout",
+        deserialize_with = "de_opt_duration",
+        serialize_with = "ser_opt_duration",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_timeout: Option<Duration>,
+    /// Retry a `tools/call` once after the backend crashed while it was in
+    /// flight, when the tool is annotated `readOnlyHint = true`. `false`
+    /// never retries. Changing it never unloads the backend.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub retry_read_only: bool,
+    /// Start the shared instance ahead of calls (`off`, `startup`,
+    /// `session`); only with `scope = "shared"`.
+    #[serde(default, skip_serializing_if = "is_default_prewarm")]
+    pub prewarm: Prewarm,
+    /// Memory limit of this server's running backends, in MB (private
+    /// memory); at least [`MIN_MEMORY_LIMIT_MB`]. Idle instances over it are
+    /// unloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_mb: Option<u64>,
+}
+
+impl ServerConfig {
+    /// Start timeout of this server, falling back to `[broker] start_timeout`.
+    pub fn start_timeout_or(&self, broker: &BrokerConfig) -> Duration {
+        self.start_timeout.unwrap_or(broker.start_timeout)
+    }
 }
 
 /// Idle policy of a backend instance that holds resource subscriptions.
@@ -454,6 +522,7 @@ impl Config {
             ));
         }
         self.debug.validate(&mut errs);
+        optimize::validate_global(&self.optimize, &mut errs);
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for (name, s) in &self.servers {
             let f = |k: &str| format!("servers.{name}.{k}");
@@ -567,6 +636,26 @@ impl Config {
                     "must be greater than 0",
                 ));
             }
+            if let Some(t) = s.start_timeout {
+                if !(MIN_START_TIMEOUT..=MAX_START_TIMEOUT).contains(&t) {
+                    errs.push(ValidationError::new(
+                        f("start_timeout"),
+                        "must be between 1s and 10m",
+                    ));
+                }
+            }
+            if s.memory_limit_mb.is_some_and(|m| m < MIN_MEMORY_LIMIT_MB) {
+                errs.push(ValidationError::new(
+                    f("memory_limit_mb"),
+                    format!("must be at least {MIN_MEMORY_LIMIT_MB}"),
+                ));
+            }
+            if s.prewarm != Prewarm::Off && s.scope != Scope::Shared {
+                errs.push(ValidationError::new(
+                    f("prewarm"),
+                    "prewarm requires scope = \"shared\"",
+                ));
+            }
             optimize::validate_server(name, s, &mut errs);
             if !s.allow_literal_env {
                 for (k, v) in &s.env {
@@ -616,6 +705,12 @@ impl Config {
             errs.push(ValidationError::new(
                 "broker.start_timeout",
                 "must be greater than 0",
+            ));
+        }
+        if b.memory_budget_mb != 0 && b.memory_budget_mb < MIN_MEMORY_BUDGET_MB {
+            errs.push(ValidationError::new(
+                "broker.memory_budget_mb",
+                format!("must be 0 (off) or at least {MIN_MEMORY_BUDGET_MB}"),
             ));
         }
         if b.token_file.is_some() && b.token_env.is_some() {
@@ -1030,8 +1125,9 @@ mod debug;
 mod optimize;
 
 pub use optimize::{
-    changed_servers, optimize_changed, BatchMode, CacheConfig, CacheHit, Encode, GlobPattern,
-    OptimizeConfig, PointerGlob, ToolFilter, ToolOptConfig, MIN_MAX_RESULT_BYTES,
+    changed_servers, optimize_changed, AutoMode, BatchMode, CacheConfig, CacheHit, Encode,
+    GlobPattern, GlobalOptimizeConfig, OptimizeConfig, PointerGlob, ToolFilter, ToolOptConfig,
+    MIN_MAX_RESULT_BYTES,
 };
 
 pub use debug::{

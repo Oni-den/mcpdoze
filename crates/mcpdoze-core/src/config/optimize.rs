@@ -128,10 +128,100 @@ pub struct OptimizeConfig {
     /// Batch meta-tool availability.
     #[serde(default, skip_serializing_if = "is_default_batch")]
     pub batch: BatchMode,
+    /// Remove `outputSchema` from every listed tool of this server. Applies at
+    /// view time only: results (and `structuredContent`) are untouched.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strip_output_schema: bool,
 }
 
 fn is_zero_u64(n: &u64) -> bool {
     *n == 0
+}
+
+/// Automatic optimisation applied to servers without an `[servers.<name>.optimize]`
+/// table (`[optimize] auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoMode {
+    /// No automatic optimisation (default).
+    #[default]
+    Off,
+    /// The conservative policy of `docs/OPTIMIZE.md` ("auto = safe").
+    Safe,
+}
+
+fn is_default_auto(a: &AutoMode) -> bool {
+    *a == AutoMode::Off
+}
+
+/// Default `auto_description_max_chars`.
+pub const DEFAULT_AUTO_DESCRIPTION_MAX_CHARS: u32 = 300;
+/// Smallest accepted `auto_description_max_chars`.
+pub const MIN_AUTO_DESCRIPTION_MAX_CHARS: u32 = 40;
+/// Default `auto_max_result_bytes`.
+pub const DEFAULT_AUTO_MAX_RESULT_BYTES: u64 = 65_536;
+/// Default `auto_strip_output_schema_bytes`.
+pub const DEFAULT_AUTO_STRIP_OUTPUT_SCHEMA_BYTES: u64 = 32_768;
+
+/// `[optimize]`: the global, top-level optimisation table. Unknown keys are
+/// rejected. Defaults give exactly the v0.3 behaviour.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalOptimizeConfig {
+    /// Automatic policy for servers without an `optimize` table.
+    #[serde(default, skip_serializing_if = "is_default_auto")]
+    pub auto: AutoMode,
+    /// `description_max_chars` used by `auto = "safe"`; at least
+    /// [`MIN_AUTO_DESCRIPTION_MAX_CHARS`].
+    #[serde(
+        default = "default_auto_description_max_chars",
+        skip_serializing_if = "is_default_auto_description_max_chars"
+    )]
+    pub auto_description_max_chars: u32,
+    /// `max_result_bytes` used by `auto = "safe"`: `0` = no truncation, else
+    /// at least [`MIN_MAX_RESULT_BYTES`].
+    #[serde(
+        default = "default_auto_max_result_bytes",
+        skip_serializing_if = "is_default_auto_max_result_bytes"
+    )]
+    pub auto_max_result_bytes: u64,
+    /// `auto = "safe"` strips `outputSchema` of a server whose raw tool list
+    /// (compact JSON) is larger than this many bytes; `0` = never.
+    #[serde(
+        default = "default_auto_strip_output_schema_bytes",
+        skip_serializing_if = "is_default_auto_strip_output_schema_bytes"
+    )]
+    pub auto_strip_output_schema_bytes: u64,
+}
+
+fn default_auto_description_max_chars() -> u32 {
+    DEFAULT_AUTO_DESCRIPTION_MAX_CHARS
+}
+fn default_auto_max_result_bytes() -> u64 {
+    DEFAULT_AUTO_MAX_RESULT_BYTES
+}
+fn default_auto_strip_output_schema_bytes() -> u64 {
+    DEFAULT_AUTO_STRIP_OUTPUT_SCHEMA_BYTES
+}
+fn is_default_auto_description_max_chars(n: &u32) -> bool {
+    *n == DEFAULT_AUTO_DESCRIPTION_MAX_CHARS
+}
+fn is_default_auto_max_result_bytes(n: &u64) -> bool {
+    *n == DEFAULT_AUTO_MAX_RESULT_BYTES
+}
+fn is_default_auto_strip_output_schema_bytes(n: &u64) -> bool {
+    *n == DEFAULT_AUTO_STRIP_OUTPUT_SCHEMA_BYTES
+}
+
+impl Default for GlobalOptimizeConfig {
+    fn default() -> Self {
+        Self {
+            auto: AutoMode::Off,
+            auto_description_max_chars: DEFAULT_AUTO_DESCRIPTION_MAX_CHARS,
+            auto_max_result_bytes: DEFAULT_AUTO_MAX_RESULT_BYTES,
+            auto_strip_output_schema_bytes: DEFAULT_AUTO_STRIP_OUTPUT_SCHEMA_BYTES,
+        }
+    }
 }
 
 /// `[servers.<name>.tools.<tool>]`: per-tool argument and result settings,
@@ -149,6 +239,10 @@ pub struct ToolOptConfig {
     /// JSON-pointer globs of the result to remove. Mutually exclusive with `keep`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drop: Vec<String>,
+    /// Text result encoding for this tool. Overrides `optimize.encode`; `none`
+    /// exempts the tool from a server-wide `toon`. Unset = inherit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode: Option<Encode>,
 }
 
 // ------------------------------------------------------------ glob matching
@@ -479,6 +573,22 @@ fn prefix_match(p: &[PSeg], s: &[String]) -> bool {
 
 // ------------------------------------------------------------ validation
 
+/// Validate the global `[optimize]` table.
+pub(super) fn validate_global(g: &GlobalOptimizeConfig, errs: &mut Vec<ValidationError>) {
+    if g.auto_description_max_chars < MIN_AUTO_DESCRIPTION_MAX_CHARS {
+        errs.push(ValidationError::new(
+            "optimize.auto_description_max_chars",
+            format!("must be at least {MIN_AUTO_DESCRIPTION_MAX_CHARS}"),
+        ));
+    }
+    if g.auto_max_result_bytes != 0 && g.auto_max_result_bytes < MIN_MAX_RESULT_BYTES {
+        errs.push(ValidationError::new(
+            "optimize.auto_max_result_bytes",
+            format!("must be 0 (off) or at least {MIN_MAX_RESULT_BYTES}"),
+        ));
+    }
+}
+
 /// Validate one server's `optimize` and `tools` tables.
 pub(super) fn validate_server(name: &str, s: &ServerConfig, errs: &mut Vec<ValidationError>) {
     if let Some(o) = &s.optimize {
@@ -565,10 +675,15 @@ fn optimize_parts(
     }
 }
 
-/// Names of servers whose `optimize` or `tools` tables differ between `old`
-/// and `new`, sorted. A server missing on one side counts as having neither
-/// table, so adding or removing a server with no optimisation settings is
-/// not a change here.
+/// Names of servers whose optimisation settings differ between `old` and
+/// `new`, sorted.
+///
+/// Covers each server's `optimize` and `tools` tables and the global
+/// `[optimize]` table. A global change affects only servers that have no
+/// `optimize` table in either config (`auto` never applies to the others), so
+/// those are the names reported for it. A server missing on one side counts as
+/// having neither table, so adding or removing a server with no optimisation
+/// settings is not a change here.
 ///
 /// The admin apply should set `ReloadResponse::optimize_changed` from this and
 /// use it to send `notifications/tools/list_changed`. These tables never
@@ -580,15 +695,23 @@ pub fn changed_servers(old: &Config, new: &Config) -> Vec<String> {
         .chain(new.servers.keys())
         .map(String::as_str)
         .collect();
+    let global_changed = old.optimize != new.optimize;
     names
         .into_iter()
-        .filter(|n| optimize_parts(old.servers.get(*n)) != optimize_parts(new.servers.get(*n)))
+        .filter(|n| {
+            let (o, w) = (old.servers.get(*n), new.servers.get(*n));
+            let table_changed = optimize_parts(o) != optimize_parts(w);
+            let auto_affected = global_changed
+                && o.is_none_or(|s| s.optimize.is_none())
+                && w.is_none_or(|s| s.optimize.is_none());
+            table_changed || auto_affected
+        })
         .map(str::to_owned)
         .collect()
 }
 
-/// Whether any server's `optimize` or `tools` table changed; see
-/// [`changed_servers`].
+/// Whether any server's optimisation settings changed, including the global
+/// `[optimize]` table; see [`changed_servers`].
 pub fn optimize_changed(old: &Config, new: &Config) -> bool {
     !changed_servers(old, new).is_empty()
 }

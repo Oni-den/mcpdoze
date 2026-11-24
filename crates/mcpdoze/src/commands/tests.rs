@@ -130,6 +130,9 @@ fn status_row(name: &str, running: bool) -> ServerStatus {
         last_error: None,
         scope: "shared".into(),
         instances: Vec::new(),
+        fail_class: None,
+        last_cause: None,
+        retry_in_secs: None,
     }
 }
 

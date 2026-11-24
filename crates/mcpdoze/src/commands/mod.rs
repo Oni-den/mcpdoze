@@ -496,6 +496,10 @@ pub fn build_register(a: &AddArgs) -> Result<RegisterRequest> {
             call_timeout: None,
             optimize: None,
             tools: Default::default(),
+            start_timeout: None,
+            retry_read_only: true,
+            prewarm: Default::default(),
+            memory_limit_mb: None,
         },
     })
 }

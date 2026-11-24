@@ -1146,3 +1146,292 @@ fn reload_change_detection_ignores_unrelated_servers() {
     with.servers.get_mut("example").unwrap().optimize = Some(OptimizeConfig::default());
     assert_eq!(changed_servers(&base, &with), ["example"]);
 }
+
+// ------------------------------------------------------- v0.4 config keys
+
+const V04: &str = r#"
+[broker]
+memory_budget_mb = 512
+
+[optimize]
+auto = "safe"
+auto_description_max_chars = 500
+auto_max_result_bytes = 0
+auto_strip_output_schema_bytes = 4096
+
+[servers.example]
+transport = "stdio"
+command = "c"
+start_timeout = "90s"
+retry_read_only = false
+prewarm = "session"
+memory_limit_mb = 2048
+
+[servers.example.optimize]
+strip_output_schema = true
+
+[servers.example.tools.list_items]
+encode = "toon"
+
+[servers.example.tools.get_blob]
+encode = "none"
+"#;
+
+#[test]
+fn v04_keys_parse_and_round_trip() {
+    let c = cfg(V04);
+    c.validate().unwrap();
+    assert_eq!(c.broker.memory_budget_mb, 512);
+    assert_eq!(c.optimize.auto, AutoMode::Safe);
+    assert_eq!(c.optimize.auto_description_max_chars, 500);
+    assert_eq!(c.optimize.auto_max_result_bytes, 0);
+    assert_eq!(c.optimize.auto_strip_output_schema_bytes, 4096);
+    let s = &c.servers["example"];
+    assert_eq!(s.start_timeout, Some(Duration::from_secs(90)));
+    assert!(!s.retry_read_only);
+    assert_eq!(s.prewarm, Prewarm::Session);
+    assert_eq!(s.memory_limit_mb, Some(2048));
+    assert!(s.optimize.as_ref().unwrap().strip_output_schema);
+    assert_eq!(s.tools["list_items"].encode, Some(Encode::Toon));
+    assert_eq!(s.tools["get_blob"].encode, Some(Encode::None));
+
+    let text = toml::to_string(s).expect("toml");
+    let back: ServerConfig = toml::from_str(&text).expect("re-parse");
+    assert_eq!(&back, s, "{text}");
+    let json = serde_json::to_string(s).unwrap();
+    let back: ServerConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(&back, s);
+}
+
+#[test]
+fn global_optimize_defaults_and_unknown_keys() {
+    let c = cfg("");
+    assert_eq!(c.optimize, GlobalOptimizeConfig::default());
+    assert_eq!(c.optimize.auto, AutoMode::Off);
+    assert_eq!(c.optimize.auto_description_max_chars, 300);
+    assert_eq!(c.optimize.auto_max_result_bytes, 65_536);
+    assert_eq!(c.optimize.auto_strip_output_schema_bytes, 32_768);
+    assert_eq!(c.broker.memory_budget_mb, 0);
+    assert!(Config::parse("[optimize]\nbogus = 1\n").is_err());
+    assert!(Config::parse("[optimize]\nauto = \"all\"\n").is_err());
+}
+
+#[test]
+fn global_optimize_ranges_are_checked() {
+    let e = errs("[optimize]\nauto_description_max_chars = 39\nauto_max_result_bytes = 100\n");
+    assert!(has(&e, "optimize.auto_description_max_chars"), "{e:?}");
+    assert!(has(&e, "optimize.auto_max_result_bytes"), "{e:?}");
+    cfg("[optimize]\nauto_description_max_chars = 40\nauto_max_result_bytes = 512\n")
+        .validate()
+        .unwrap();
+    cfg("[optimize]\nauto_max_result_bytes = 0\n")
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn strip_output_schema_and_tool_encode_checked() {
+    let c = cfg(&format!(
+        "{PLAIN}[servers.x.optimize]\nstrip_output_schema = true\n"
+    ));
+    c.validate().unwrap();
+    assert!(
+        c.servers["x"]
+            .optimize
+            .as_ref()
+            .unwrap()
+            .strip_output_schema
+    );
+    assert!(Config::parse(&format!("{PLAIN}[servers.x.tools.t]\nencode = \"gzip\"\n")).is_err());
+    let c = cfg(&format!("{PLAIN}[servers.x.tools.t]\nencode = \"toon\"\n"));
+    c.validate().unwrap();
+    assert_eq!(c.servers["x"].tools["t"].encode, Some(Encode::Toon));
+}
+
+#[test]
+fn start_timeout_alias_range_and_fallback() {
+    let c = cfg(&format!("{PLAIN}init_timeout = \"45s\"\n"));
+    assert_eq!(c.servers["x"].start_timeout, Some(Duration::from_secs(45)));
+    c.validate().unwrap();
+
+    cfg(&format!("{PLAIN}start_timeout = \"1s\"\n"))
+        .validate()
+        .unwrap();
+    cfg(&format!("{PLAIN}start_timeout = \"10m\"\n"))
+        .validate()
+        .unwrap();
+
+    for bad in ["500ms", "11m", "0s"] {
+        let e = errs(&format!("{PLAIN}start_timeout = \"{bad}\"\n"));
+        assert!(has(&e, "servers.x.start_timeout"), "{bad}: {e:?}");
+    }
+
+    let broker = BrokerConfig::default();
+    let plain = &cfg(PLAIN).servers["x"];
+    assert_eq!(plain.start_timeout_or(&broker), Duration::from_secs(60));
+    let own = &cfg(&format!("{PLAIN}start_timeout = \"2m\"\n")).servers["x"];
+    assert_eq!(own.start_timeout_or(&broker), Duration::from_secs(120));
+}
+
+#[test]
+fn retry_read_only_default_and_serialisation() {
+    assert!(cfg(PLAIN).servers["x"].retry_read_only);
+    let off = &cfg(&format!("{PLAIN}retry_read_only = false\n")).servers["x"];
+    assert!(!off.retry_read_only);
+    let text = toml::to_string(off).unwrap();
+    assert!(text.contains("retry_read_only = false"), "{text}");
+}
+
+#[test]
+fn prewarm_values_and_scope_rule() {
+    assert_eq!(cfg(PLAIN).servers["x"].prewarm, Prewarm::Off);
+    for p in ["startup", "session"] {
+        cfg(&format!("{PLAIN}prewarm = \"{p}\"\n"))
+            .validate()
+            .unwrap();
+    }
+    let e = errs(&format!(
+        "{PLAIN}prewarm = \"startup\"\nscope = \"per-cwd\"\n"
+    ));
+    assert!(has(&e, "servers.x.prewarm"), "{e:?}");
+    let e = errs(&format!(
+        "{PLAIN}prewarm = \"session\"\nscope = \"per-session\"\n"
+    ));
+    assert!(has(&e, "servers.x.prewarm"), "{e:?}");
+    assert!(Config::parse(&format!("{PLAIN}prewarm = \"later\"\n")).is_err());
+}
+
+#[test]
+fn memory_limit_and_budget_ranges() {
+    let e = errs(&format!("{PLAIN}memory_limit_mb = 15\n"));
+    assert!(has(&e, "servers.x.memory_limit_mb"), "{e:?}");
+    cfg(&format!("{PLAIN}memory_limit_mb = 16\n"))
+        .validate()
+        .unwrap();
+
+    for (mb, ok) in [(0u64, true), (63, false), (64, true)] {
+        let c = cfg(&format!("[broker]\nmemory_budget_mb = {mb}\n"));
+        match c.validate() {
+            Ok(()) => assert!(ok, "budget {mb} should be refused"),
+            Err(e) => {
+                assert!(!ok, "budget {mb} should be accepted");
+                assert!(has(&e, "broker.memory_budget_mb"), "{e:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn v03_server_serialises_byte_identical() {
+    // A v0.3 table: none of the v0.4 keys may appear at their defaults.
+    let s = &cfg(PLAIN).servers["x"];
+    assert_eq!(
+        toml::to_string(s).unwrap(),
+        "transport = \"stdio\"\ncommand = \"c\"\n"
+    );
+    assert_eq!(
+        serde_json::to_string(s).unwrap(),
+        r#"{"transport":"stdio","command":"c"}"#
+    );
+}
+
+#[test]
+fn optimize_changed_covers_global_table_and_new_keys() {
+    let base = cfg(GOOD);
+    assert!(!optimize_changed(&base, &cfg(GOOD)));
+
+    // Global auto: neither server has a table, so both are affected.
+    let mut auto = base.clone();
+    auto.optimize.auto = AutoMode::Safe;
+    assert!(optimize_changed(&base, &auto));
+    assert_eq!(changed_servers(&base, &auto), ["example", "remote"]);
+
+    // A server with its own table ignores the global auto policy.
+    let mut with_table = base.clone();
+    with_table.servers.get_mut("example").unwrap().optimize = Some(OptimizeConfig::default());
+    let mut auto2 = with_table.clone();
+    auto2.optimize.auto = AutoMode::Safe;
+    assert_eq!(changed_servers(&with_table, &auto2), ["remote"]);
+
+    // strip_output_schema is a table change on that server.
+    let mut strip = with_table.clone();
+    strip
+        .servers
+        .get_mut("example")
+        .unwrap()
+        .optimize
+        .as_mut()
+        .unwrap()
+        .strip_output_schema = true;
+    assert_eq!(changed_servers(&with_table, &strip), ["example"]);
+    assert!(optimize_changed(&with_table, &strip));
+
+    // Per-tool encode is a table change too.
+    let mut enc = with_table.clone();
+    enc.servers.get_mut("example").unwrap().tools.insert(
+        "t".into(),
+        ToolOptConfig {
+            encode: Some(Encode::Toon),
+            ..Default::default()
+        },
+    );
+    assert_eq!(changed_servers(&with_table, &enc), ["example"]);
+}
+
+#[test]
+fn admin_v04_types_round_trip_and_stay_compatible() {
+    use crate::admin::api::{
+        InstanceStatus, ListPreview, OptimizePreviewResponse, ServerStatus, StartResponse,
+    };
+
+    let preview = OptimizePreviewResponse {
+        auto: "safe".into(),
+        servers: vec![ListPreview {
+            server: "x".into(),
+            source: "auto".into(),
+            tools: 2,
+            tools_listed: 2,
+            raw_bytes: 1000,
+            listed_bytes: 400,
+            est_raw_tokens: 250,
+            est_listed_tokens: 100,
+            output_schema_bytes: 300,
+            description_bytes: 200,
+        }],
+    };
+    let json = serde_json::to_string(&preview).unwrap();
+    let back: OptimizePreviewResponse = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, preview);
+
+    let start = StartResponse {
+        name: "x".into(),
+        state: "running".into(),
+        startup_ms: 12,
+    };
+    let json = serde_json::to_string(&start).unwrap();
+    assert_eq!(serde_json::from_str::<StartResponse>(&json).unwrap(), start);
+
+    // Old status JSON (no new fields) still parses, and the new fields stay
+    // out of the JSON when unset.
+    let old = r#"{"scope_key":"","state":"stopped","pids":[],"rss_bytes":0,
+        "private_bytes":0,"in_flight":0,"idle_remaining_secs":null,"calls":0,
+        "restarts":0,"failures":0,"last_error":null}"#;
+    let inst: InstanceStatus = serde_json::from_str(old).unwrap();
+    assert!(inst.fail_class.is_none() && inst.last_cause.is_none() && inst.retry_in_secs.is_none());
+    let text = serde_json::to_string(&inst).unwrap();
+    assert!(
+        !text.contains("fail_class") && !text.contains("retry_in_secs"),
+        "{text}"
+    );
+
+    let with = r#"{"name":"x","prefix":"x","transport":"stdio","state":"failed",
+        "pids":[],"rss_bytes":0,"private_bytes":0,"in_flight":0,
+        "idle_remaining_secs":null,"calls":0,"restarts":0,"failures":1,
+        "last_error":"e","fail_class":"config_error","last_cause":"Cannot find module",
+        "retry_in_secs":30}"#;
+    let st: ServerStatus = serde_json::from_str(with).unwrap();
+    assert_eq!(st.fail_class.as_deref(), Some("config_error"));
+    assert_eq!(st.retry_in_secs, Some(30));
+    assert_eq!(st.last_cause.as_deref(), Some("Cannot find module"));
+    assert_eq!(st.scope, "shared");
+}

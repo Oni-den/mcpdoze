@@ -53,6 +53,18 @@ pub struct ServerStatus {
     /// One entry per backend instance `(server, scope_key)`.
     #[serde(default)]
     pub instances: Vec<InstanceStatus>,
+    /// Class of the failure behind `last_error` while the server is failed
+    /// (`crash`, `start_timeout`, `config_error`, `http_auth`, ...). Absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_class: Option<String>,
+    /// One-line cause of the current failure, scrubbed. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cause: Option<String>,
+    /// Seconds until the next start is allowed while the server is in a
+    /// failure backoff. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_in_secs: Option<u64>,
 }
 
 fn default_scope() -> String {
@@ -93,6 +105,16 @@ pub struct InstanceStatus {
     /// (`None` while the log has none, or diagnostics never ran).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<LastFailure>,
+    /// Class of this instance's current failure (see
+    /// [`ServerStatus::fail_class`]). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_class: Option<String>,
+    /// One-line cause of this instance's current failure. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cause: Option<String>,
+    /// Seconds until this instance may start again. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_in_secs: Option<u64>,
 }
 
 fn default_debug() -> String {
@@ -172,6 +194,52 @@ pub struct RemoveResponse {
     pub name: String,
     /// True if the config file was updated.
     pub persisted: bool,
+}
+
+/// One server in [`OptimizePreviewResponse::servers`]: the tool list as an
+/// agent sees it, before and after the optimisation policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPreview {
+    /// Server name.
+    pub server: String,
+    /// Where the policy comes from: `none`, `table` or `auto`.
+    pub source: String,
+    /// Tools the backend lists.
+    pub tools: usize,
+    /// Tools the broker would list to an agent.
+    pub tools_listed: usize,
+    /// Compact JSON bytes of the raw tool list.
+    pub raw_bytes: u64,
+    /// Compact JSON bytes of the list as the agent would see it.
+    pub listed_bytes: u64,
+    /// Estimated tokens of the raw list.
+    pub est_raw_tokens: u64,
+    /// Estimated tokens of the listed list.
+    pub est_listed_tokens: u64,
+    /// Bytes of every `outputSchema` in the raw list.
+    pub output_schema_bytes: u64,
+    /// Bytes of every tool description in the raw list.
+    pub description_bytes: u64,
+}
+
+/// `GET /optimize/preview` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptimizePreviewResponse {
+    /// Global `[optimize] auto`: `off` or `safe`.
+    pub auto: String,
+    /// One entry per previewed server, ordered by name.
+    pub servers: Vec<ListPreview>,
+}
+
+/// `POST /servers/{name}/start` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartResponse {
+    /// Server name.
+    pub name: String,
+    /// State after the start attempt (`running` on success).
+    pub state: String,
+    /// Milliseconds the start took.
+    pub startup_ms: u64,
 }
 
 /// `POST /servers/{name}/stop` query.

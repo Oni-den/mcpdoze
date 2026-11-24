@@ -334,6 +334,9 @@ async fn instance_status(key: String, inst: Arc<Instance>, last: &LastView) -> I
         last_error: inst.last_error(),
         debug: inst.tap().level().as_str().to_owned(),
         last_failure,
+        fail_class: None,
+        last_cause: None,
+        retry_in_secs: None,
     }
 }
 
@@ -364,6 +367,9 @@ async fn server_status(server: &Server, last: &LastView) -> ServerStatus {
         last_error: None,
         scope: scope_name(server.scope()).to_owned(),
         instances: Vec::new(),
+        fail_class: None,
+        last_cause: None,
+        retry_in_secs: None,
     };
     for i in &instances {
         st.pids.extend(&i.pids);
@@ -415,6 +421,7 @@ impl Control {
                     servers: BTreeMap::new(),
                     stats: config.stats.clone(),
                     debug: config.debug.clone(),
+                    optimize: config.optimize.clone(),
                 },
                 pending: Some(config),
                 ..ControlState::default()
