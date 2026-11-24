@@ -8,22 +8,32 @@ use serde_json::Value;
 use super::ServerPolicy;
 
 impl ServerPolicy {
+    /// Whether `outputSchema` is removed from the listed tools: configured,
+    /// or (`auto`) the raw list `tools` is larger than the threshold.
+    fn strips_output_schema(&self, tools: &[Value]) -> bool {
+        self.strip_output_schema
+            || self.auto_strip_bytes.is_some_and(|limit| {
+                limit > 0 && serde_json::to_vec(tools).map_or(0, |v| v.len() as u64) > limit
+            })
+    }
+
     /// The tools as listed to agents: denied tools removed, descriptions cut,
     /// schema prose stripped. Names are still the backend's.
     pub fn view_tools(&self, tools: &[Value]) -> Vec<Value> {
+        let strip = self.strips_output_schema(tools);
         tools
             .iter()
             .filter(|t| t["name"].as_str().is_some_and(|n| self.allows(n)))
-            .map(|t| self.view_tool(t))
+            .map(|t| self.view_tool(t, strip))
             .collect()
     }
 
     // A transform that changes `structuredContent` (the field filter) must
     // remove the tool's `outputSchema` here: the filtered result no longer
     // validates against it. Truncation and minify leave it alone.
-    fn view_tool(&self, tool: &Value) -> Value {
+    fn view_tool(&self, tool: &Value, strip_output: bool) -> Value {
         let mut t = tool.clone();
-        if t["name"].as_str().is_some_and(|n| self.filters_tool(n)) {
+        if strip_output || t["name"].as_str().is_some_and(|n| self.filters_tool(n)) {
             if let Some(o) = t.as_object_mut() {
                 o.remove("outputSchema");
             }

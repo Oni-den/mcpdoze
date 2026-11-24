@@ -31,26 +31,25 @@ pub(super) enum ListError {
     Rpc(Value),
 }
 
-/// Environment variable that shortens [`LIST_TIMEOUT`] (milliseconds). Test
-/// hook only; unset in production.
-pub const LIST_TIMEOUT_ENV: &str = "MCPDOZE_TEST_LIST_TIMEOUT_MS";
-
-/// The list timeout: [`LIST_TIMEOUT`] unless the test hook is set.
-fn list_timeout() -> std::time::Duration {
-    std::env::var(LIST_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map_or(LIST_TIMEOUT, std::time::Duration::from_millis)
-}
-
-/// One list request with a timeout (cancelled at the backend on timeout).
+/// One list request with the default [`LIST_TIMEOUT`] (cancelled at the
+/// backend on timeout).
 pub(super) async fn call_bounded(
     conn: &Conn,
     method: &str,
     params: Value,
 ) -> Result<Value, CallError> {
+    call_bounded_for(conn, method, params, LIST_TIMEOUT).await
+}
+
+/// One list request with an explicit timeout (`Tuning.list_timeout`).
+pub(super) async fn call_bounded_for(
+    conn: &Conn,
+    method: &str,
+    params: Value,
+    limit: std::time::Duration,
+) -> Result<Value, CallError> {
     let (id, rx) = conn.begin(method, params, CallMeta::default()).await?;
-    match tokio::time::timeout(list_timeout(), rx).await {
+    match tokio::time::timeout(limit, rx).await {
         Ok(r) => r.unwrap_or(Err(CallError::Closed)),
         Err(_) => {
             conn.cancel(id, "timed out");
@@ -101,6 +100,7 @@ pub(super) async fn list_paged(
     tap: &DiagTap,
     method: &str,
     key: &str,
+    limit: std::time::Duration,
 ) -> Result<Vec<Value>, ListError> {
     let mut out = Vec::new();
     let mut cursor: Option<Value> = None;
@@ -111,7 +111,7 @@ pub(super) async fn list_paged(
             Some(c) => json!({"cursor": c}),
             None => json!({}),
         };
-        let resp = match call_bounded(conn, method, params).await {
+        let resp = match call_bounded_for(conn, method, params, limit).await {
             Ok(r) => r,
             Err(e) => {
                 note_list_failed(tap, conn, false, method, started, pages);
@@ -150,8 +150,9 @@ pub(super) async fn list_optional(
     tap: &DiagTap,
     method: &str,
     key: &str,
+    limit: std::time::Duration,
 ) -> Result<Vec<Value>, CallError> {
-    match list_paged(conn, tap, method, key).await {
+    match list_paged(conn, tap, method, key, limit).await {
         Ok(v) => Ok(v),
         Err(ListError::Rpc(_)) => Ok(Vec::new()),
         Err(ListError::Call(e)) => Err(e),
@@ -159,14 +160,18 @@ pub(super) async fn list_optional(
 }
 
 /// Lists everything a backend offers, per its advertised capabilities.
-pub(super) async fn list_all(conn: &Conn, tap: &DiagTap) -> Result<CatalogEntry, CallError> {
+pub(super) async fn list_all(
+    conn: &Conn,
+    tap: &DiagTap,
+    limit: std::time::Duration,
+) -> Result<CatalogEntry, CallError> {
     let init = conn.init_result();
     let caps = init
         .get("capabilities")
         .cloned()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    let tools = match list_paged(conn, tap, "tools/list", "tools").await {
+    let tools = match list_paged(conn, tap, "tools/list", "tools", limit).await {
         Ok(v) => v,
         Err(ListError::Rpc(_)) if caps.get("tools").is_none() => Vec::new(),
         Err(ListError::Rpc(e)) => {
@@ -175,14 +180,21 @@ pub(super) async fn list_all(conn: &Conn, tap: &DiagTap) -> Result<CatalogEntry,
         Err(ListError::Call(e)) => return Err(e),
     };
     let prompts = if caps.get("prompts").is_some() {
-        list_optional(conn, tap, "prompts/list", "prompts").await?
+        list_optional(conn, tap, "prompts/list", "prompts", limit).await?
     } else {
         Vec::new()
     };
     let (resources, resource_templates) = if caps.get("resources").is_some() {
         (
-            list_optional(conn, tap, "resources/list", "resources").await?,
-            list_optional(conn, tap, "resources/templates/list", "resourceTemplates").await?,
+            list_optional(conn, tap, "resources/list", "resources", limit).await?,
+            list_optional(
+                conn,
+                tap,
+                "resources/templates/list",
+                "resourceTemplates",
+                limit,
+            )
+            .await?,
         )
     } else {
         (Vec::new(), Vec::new())
@@ -277,7 +289,9 @@ impl Router {
                 let tap = self.tap_for(&server.name, &inst_key);
                 (
                     server.catalog_key_of(&inst_key),
-                    list_all(&c, &tap).await.map_err(|e| e.to_string()),
+                    list_all(&c, &tap, self.list_timeout())
+                        .await
+                        .map_err(|e| e.to_string()),
                 )
             }
             None if allow_probe => (None, self.probe_list(server).await),
@@ -315,7 +329,7 @@ impl Router {
         let res = async {
             let guard = inst.acquire().await.map_err(|e| e.to_string())?;
             let tap = inst.tap();
-            let r = list_all(guard.conn(), &tap)
+            let r = list_all(guard.conn(), &tap, self.list_timeout())
                 .await
                 .map_err(|e| e.to_string());
             drop(guard);
@@ -531,7 +545,7 @@ impl Router {
         let guard = server.instance.acquire().await.map_err(|e| e.to_string())?;
         lock(&server.listed).insert(String::new(), guard.conn().generation());
         let tap = guard.instance().tap();
-        let entry = list_all(guard.conn(), &tap)
+        let entry = list_all(guard.conn(), &tap, self.list_timeout())
             .await
             .map_err(|e| e.to_string())?;
         drop(guard);

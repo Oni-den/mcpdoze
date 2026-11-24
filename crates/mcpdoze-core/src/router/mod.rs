@@ -459,6 +459,12 @@ pub struct Router {
     next_req: AtomicU64,
     /// Compiled `optimize` policies by server name (absent: untouched).
     policies: RwLock<HashMap<String, Arc<optimize::ServerPolicy>>>,
+    /// The global `[optimize]` table (`auto`), when set.
+    auto: RwLock<Option<crate::config::GlobalOptimizeConfig>>,
+    /// `auto` policies derived per server (cleared on any policy change).
+    auto_policies: RwLock<HashMap<String, Arc<optimize::ServerPolicy>>>,
+    /// Timeout of one list request to a backend, in milliseconds.
+    list_timeout_ms: AtomicU64,
     /// Broker-served meta-tools (`mcpdoze__*`).
     meta: RwLock<optimize::meta::MetaRegistry>,
     /// Truncated results for `mcpdoze__result_get`.
@@ -512,6 +518,11 @@ impl Router {
             diag_secrets: RwLock::new(Vec::new()),
             next_req: AtomicU64::new(1),
             policies: RwLock::new(HashMap::new()),
+            auto: RwLock::new(None),
+            auto_policies: RwLock::new(HashMap::new()),
+            list_timeout_ms: AtomicU64::new(
+                u64::try_from(tuning.list_timeout.as_millis()).unwrap_or(u64::MAX),
+            ),
             meta: RwLock::new({
                 let mut reg = optimize::meta::MetaRegistry::default();
                 reg.register(Arc::new(optimize::meta::ResultGet::new(me.clone())));
@@ -529,20 +540,76 @@ impl Router {
     pub fn set_policy(&self, server: &str, policy: Option<optimize::ServerPolicy>) {
         // A changed policy may change what is cacheable: start clean.
         self.cache.invalidate_server(server);
-        let mut m = self.policies.write().unwrap_or_else(|e| e.into_inner());
-        match policy {
-            Some(p) => m.insert(server.to_owned(), Arc::new(p)),
-            None => m.remove(server),
-        };
+        {
+            let mut m = self.policies.write().unwrap_or_else(|e| e.into_inner());
+            match policy {
+                Some(p) => m.insert(server.to_owned(), Arc::new(p)),
+                None => m.remove(server),
+            };
+        }
+        self.auto_policies
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server);
     }
 
-    /// The optimisation policy of `server`, if it has one.
+    /// Sets (or with `None` clears) the global `[optimize]` table. With
+    /// `auto = "safe"` servers without an `optimize` table get the automatic
+    /// policy. Callers announce the changed lists with
+    /// [`notify_tools_changed`](Router::notify_tools_changed).
+    pub fn set_auto(&self, global: Option<crate::config::GlobalOptimizeConfig>) {
+        *self.auto.write().unwrap_or_else(|e| e.into_inner()) = global;
+        self.auto_policies
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// The effective optimisation policy of `server`: its compiled table
+    /// policy when it has an `optimize` table, else the `auto` policy (when
+    /// `auto = "safe"`, with the server's per-tool entries on top), else its
+    /// per-tool-only policy, else `None`.
     pub fn policy(&self, server: &str) -> Option<Arc<optimize::ServerPolicy>> {
-        self.policies
+        let base = self
+            .policies
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(server)
-            .cloned()
+            .cloned();
+        if base.as_ref().is_some_and(|p| p.has_table()) {
+            return base;
+        }
+        let global = self.auto.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(global) = global.filter(|g| g.auto == crate::config::AutoMode::Safe) else {
+            return base;
+        };
+        if let Some(p) = self
+            .auto_policies
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server)
+        {
+            return Some(p.clone());
+        }
+        let p = Arc::new(optimize::ServerPolicy::auto(&global, base.as_deref())?);
+        self.auto_policies
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(server.to_owned(), p.clone());
+        Some(p)
+    }
+
+    /// Timeout of one list request to a backend.
+    pub(super) fn list_timeout(&self) -> Duration {
+        Duration::from_millis(self.list_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// Overrides the list request timeout (tests and tuning).
+    pub fn set_list_timeout(&self, limit: Duration) {
+        self.list_timeout_ms.store(
+            u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     /// The result store (`mcpdoze__result_get`).
@@ -562,6 +629,10 @@ impl Router {
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .any(|p| p.stores_results())
+            || self
+                .servers()
+                .iter()
+                .any(|s| self.policy(&s.name).is_some_and(|p| p.stores_results()))
     }
 
     /// Registers a meta-tool (`mcpdoze__<name>`), listed while it is enabled.
@@ -865,10 +936,11 @@ impl Router {
     fn check_catalog(&self, server: &Arc<Server>) {
         match self.catalog.entry(&server.name) {
             Some(e) if !e.fingerprint.is_empty() && e.fingerprint != server.fingerprint => {
-                tracing::info!(server = %server.name, "launch spec changed; catalog discarded");
-                self.catalog.remove(&server.name);
+                // Keep the stale entry: `tools/list` answers from it while the
+                // background refresh runs (stale catalog fallback).
+                tracing::info!(server = %server.name, "launch spec changed; catalog refresh queued");
                 if server.options.probe {
-                    self.spawn_refresh(server, None, true, "fingerprint changed");
+                    self.spawn_dedup_refresh(server, None, true, "fingerprint changed");
                 }
             }
             Some(e) => {
@@ -1572,7 +1644,7 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_mismatch_discards_entry() {
+    fn fingerprint_mismatch_keeps_stale_entry() {
         let c = Arc::new(MemoryCatalog::default());
         let r = Router::with(c.clone(), Tuning::default());
         let spec = BackendSpec::new("prog", ["a"]);
@@ -1592,7 +1664,8 @@ mod tests {
         );
         r.register("x", "x", spec.clone()).unwrap();
         r.register("y", "y", spec).unwrap();
-        assert!(c.entry("x").is_none());
+        // Kept for the stale fallback; a background refresh replaces it.
+        assert!(c.entry("x").is_some());
         assert!(c.entry("y").is_some());
     }
 

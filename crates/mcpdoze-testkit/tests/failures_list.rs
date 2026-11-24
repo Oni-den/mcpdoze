@@ -22,8 +22,6 @@ use serde_json::{json, Value};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mock-mcp-stdio");
 const LIMIT: Duration = Duration::from_secs(90);
-/// Test hook of the list timeout (milliseconds).
-const LIST_TIMEOUT_ENV: &str = "MCPDOZE_TEST_LIST_TIMEOUT_MS";
 
 fn spec(mock: MockServerSpec) -> BackendSpec {
     BackendSpec::new(BIN, mock.args()).start_timeout(Duration::from_secs(20))
@@ -111,9 +109,9 @@ async fn list_timeout_without_entry_skips_server_then_refresh_fills_it() {
         let s = router.create_session("2025-11-25");
         s.open_stream().unwrap();
 
-        std::env::set_var(LIST_TIMEOUT_ENV, "300");
+        router.set_list_timeout(Duration::from_millis(300));
         let first = router.list_tools(&s).await;
-        std::env::set_var(LIST_TIMEOUT_ENV, "20000");
+        router.set_list_timeout(Duration::from_secs(20));
         assert!(
             names(&first).iter().all(|n| !n.starts_with("m__")),
             "server skipped: {first:?}"
@@ -131,7 +129,6 @@ async fn list_timeout_without_entry_skips_server_then_refresh_fills_it() {
             saw_list_changed(&s, &mut changed);
             got = names(&router.list_tools(&s).await);
         }
-        std::env::remove_var(LIST_TIMEOUT_ENV);
         assert!(got.contains(&"m__slow".to_owned()));
         router.shutdown().await;
     })

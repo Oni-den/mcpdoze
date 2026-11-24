@@ -37,6 +37,7 @@ fn tuning() -> Tuning {
         backoff_base: Duration::from_millis(200),
         backoff_max: Duration::from_secs(1),
         healthy_reset: Duration::from_secs(30),
+        list_timeout: Duration::from_secs(30),
     }
 }
 

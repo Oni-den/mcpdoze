@@ -155,6 +155,7 @@ async fn modern_probe_is_served_and_legacy_still_works() {
         backoff_base: Duration::from_millis(200),
         backoff_max: Duration::from_secs(1),
         healthy_reset: Duration::from_secs(30),
+        list_timeout: Duration::from_secs(30),
     };
     let router = Router::with(Arc::new(MemoryCatalog::default()), tuning);
     let spec = BackendSpec::new(BIN, MockServerSpec::new().tools(&["pid"]).args())

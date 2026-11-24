@@ -64,6 +64,8 @@ pub struct Tuning {
     pub backoff_max: Duration,
     /// Uptime after which the failure count resets.
     pub healthy_reset: Duration,
+    /// Timeout of one `tools/list`-style request to a backend.
+    pub list_timeout: Duration,
 }
 
 impl Default for Tuning {
@@ -73,6 +75,7 @@ impl Default for Tuning {
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
             healthy_reset: Duration::from_secs(30),
+            list_timeout: Duration::from_secs(30),
         }
     }
 }

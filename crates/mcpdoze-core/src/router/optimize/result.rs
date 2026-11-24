@@ -36,7 +36,7 @@ pub struct StoreCtx<'a> {
 }
 
 /// `keep` or `drop` pointer-globs of one tool.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FieldFilter {
     keep: Vec<PointerGlob>,
     drop: Vec<PointerGlob>,
@@ -349,7 +349,7 @@ impl ServerPolicy {
         if self.minify_json && minify_json(&mut work) {
             tags.push(TAG_MINIFY.to_owned());
         }
-        if self.encode_toon && toon_encode(&mut work) {
+        if self.encodes_toon(tool) && toon_encode(&mut work) {
             tags.push(TAG_TOON.to_owned());
         }
         let mut stored = None;

@@ -13,8 +13,10 @@
 //! `isError` result or a JSON-RPC error, never a non-text block; when the
 //! transformed result is not smaller the original is sent.
 
+pub mod auto;
 pub mod cache;
 pub mod meta;
+pub mod preview;
 pub mod result;
 pub mod store;
 pub mod toon;
@@ -25,7 +27,7 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
-use crate::config::{ServerConfig, ToolFilter};
+use crate::config::{Encode, ServerConfig, ToolFilter};
 
 /// Tag recorded when `default_args` added an argument.
 pub const TAG_ARGS: &str = "args";
@@ -43,6 +45,18 @@ pub struct ServerPolicy {
     batch: crate::config::BatchMode,
     filters: HashMap<String, result::FieldFilter>,
     default_args: HashMap<String, Map<String, Value>>,
+    /// Per-tool `encode` overrides (backend tool names).
+    tool_encode: HashMap<String, Encode>,
+    /// Remove `outputSchema` from every listed tool.
+    strip_output_schema: bool,
+    /// `auto`: strip `outputSchema` when the raw tool list is larger than
+    /// this many bytes (`None` or `0`: not by size).
+    auto_strip_bytes: Option<u64>,
+    /// The server has an `[servers.<name>.optimize]` table (even an empty
+    /// one): `auto` leaves it alone.
+    has_table: bool,
+    /// This policy was derived by `auto`.
+    is_auto: bool,
     /// `tool/key` pairs already warned about (one warning each).
     warned: Mutex<HashSet<String>>,
 }
@@ -63,13 +77,19 @@ impl ServerPolicy {
                 filters.insert(n.clone(), f);
             }
         }
+        let tool_encode: HashMap<String, Encode> = server
+            .tools
+            .iter()
+            .filter_map(|(n, t)| t.encode.map(|e| (n.clone(), e)))
+            .collect();
         let Some(o) = &server.optimize else {
-            if default_args.is_empty() && filters.is_empty() {
+            if default_args.is_empty() && filters.is_empty() && tool_encode.is_empty() {
                 return Ok(None);
             }
             return Ok(Some(Self {
                 default_args,
                 filters,
+                tool_encode,
                 ..Self::default()
             }));
         };
@@ -84,8 +104,31 @@ impl ServerPolicy {
             batch: o.batch,
             filters,
             default_args,
+            tool_encode,
+            strip_output_schema: o.strip_output_schema,
+            auto_strip_bytes: None,
+            has_table: true,
+            is_auto: false,
             warned: Mutex::default(),
         }))
+    }
+
+    /// Whether the server has its own `optimize` table (`auto` skips it).
+    pub fn has_table(&self) -> bool {
+        self.has_table
+    }
+
+    /// Whether this policy was derived by `auto = "safe"`.
+    pub fn is_auto(&self) -> bool {
+        self.is_auto
+    }
+
+    /// Whether results of `tool` are TOON-encoded: the per-tool `encode`
+    /// when set, else the server-wide one.
+    pub fn encodes_toon(&self, tool: &str) -> bool {
+        self.tool_encode
+            .get(tool)
+            .map_or(self.encode_toon, |e| *e == Encode::Toon)
     }
 
     /// Whether the backend tool is listed and callable.
@@ -97,6 +140,7 @@ impl ServerPolicy {
     pub fn transforms_results(&self) -> bool {
         self.minify_json
             || self.encode_toon
+            || self.tool_encode.values().any(|e| *e == Encode::Toon)
             || self.max_result_bytes > 0
             || !self.filters.is_empty()
     }
