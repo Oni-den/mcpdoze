@@ -176,12 +176,50 @@ impl Drop for Broker {
     }
 }
 
-/// One legacy (2025-11-25) agent session.
+/// One agent session: legacy (2025-11-25) with a session id, or stateless
+/// (2026-07-28, see [`Client::stateless`]) with none.
 #[derive(Clone)]
 pub struct Client {
     pub addr: SocketAddr,
     pub session: String,
     pub headers: Vec<(String, String)>,
+    /// True for the stateless 2026-07-28 lane: no session header, `_meta` on
+    /// every request, `Mcp-Method` and `Mcp-Name` headers on every POST.
+    pub modern: bool,
+}
+
+/// `params` with the 2026-07-28 `_meta` keys (version, capabilities, client info).
+fn modern_params(params: Value) -> Value {
+    let mut p = if params.is_object() {
+        params
+    } else {
+        json!({})
+    };
+    let meta = p
+        .as_object_mut()
+        .expect("object params")
+        .entry("_meta")
+        .or_insert_with(|| json!({}));
+    meta["io.modelcontextprotocol/protocolVersion"] = json!(MODERN);
+    meta["io.modelcontextprotocol/clientCapabilities"] = json!({});
+    meta["io.modelcontextprotocol/clientInfo"] = json!({"name":"test","version":"0"});
+    p
+}
+
+/// `Mcp-Method` and, for `tools/call`, `prompts/get` and `resources/read`, `Mcp-Name`
+/// (ASCII names only; no Base64 sentinel).
+fn modern_name_headers(msg: &Value) -> Vec<(String, String)> {
+    let method = msg["method"].as_str().unwrap_or("").to_owned();
+    let name = match method.as_str() {
+        "tools/call" | "prompts/get" => msg["params"]["name"].as_str(),
+        "resources/read" => msg["params"]["uri"].as_str(),
+        _ => None,
+    };
+    let mut h = vec![("Mcp-Method".to_owned(), method.clone())];
+    if let Some(n) = name {
+        h.push(("Mcp-Name".to_owned(), n.to_owned()));
+    }
+    h
 }
 
 impl Client {
@@ -199,6 +237,19 @@ impl Client {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            modern: false,
+        }
+    }
+
+    /// A stateless 2026-07-28 client that sends `user_agent` as its `User-Agent`
+    /// and no `Mcp-Session-Id`. `rpc` and `call` add the `_meta` keys and `post`
+    /// adds the `Mcp-Method` / `Mcp-Name` headers, as a conforming client does.
+    pub fn stateless(addr: SocketAddr, user_agent: &str) -> Client {
+        Client {
+            addr,
+            session: String::new(),
+            headers: vec![("User-Agent".to_owned(), user_agent.to_owned())],
+            modern: true,
         }
     }
 
@@ -218,10 +269,14 @@ impl Client {
     }
 
     fn hdrs(&self) -> Vec<(&str, &str)> {
-        let mut h: Vec<(&str, &str)> = vec![
-            ("Mcp-Session-Id", &self.session),
-            ("MCP-Protocol-Version", LEGACY),
-        ];
+        let mut h: Vec<(&str, &str)> = if self.modern {
+            vec![("MCP-Protocol-Version", MODERN)]
+        } else {
+            vec![
+                ("Mcp-Session-Id", &self.session),
+                ("MCP-Protocol-Version", LEGACY),
+            ]
+        };
         for (k, v) in &self.headers {
             h.push((k, v));
         }
@@ -229,11 +284,24 @@ impl Client {
     }
 
     pub async fn post(&self, msg: Value) -> Resp {
-        raw(self.addr, "POST", "/mcp", &self.hdrs(), &msg.to_string()).await
+        if !self.modern {
+            return raw(self.addr, "POST", "/mcp", &self.hdrs(), &msg.to_string()).await;
+        }
+        let extra = modern_name_headers(&msg);
+        let mut h = self.hdrs();
+        for (k, v) in &extra {
+            h.push((k, v));
+        }
+        raw(self.addr, "POST", "/mcp", &h, &msg.to_string()).await
     }
 
     /// A request; returns the whole JSON-RPC response.
     pub async fn rpc(&self, id: i64, method: &str, params: Value) -> Value {
+        let params = if self.modern {
+            modern_params(params)
+        } else {
+            params
+        };
         let r = self
             .post(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await;

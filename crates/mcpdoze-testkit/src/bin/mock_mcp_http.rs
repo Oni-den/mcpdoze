@@ -14,7 +14,8 @@
 //! sends `notifications/resources/updated` on them, tool `sub_stats`
 //! reports counters), `--status N` (every `tools/call` is answered with HTTP
 //! status N and a plain-text body), `--html-error` (every `tools/call` is
-//! answered with an HTML error page; status 502 unless `--status` is given).
+//! answered with an HTML error page; status 502 unless `--status` is given),
+//! `--auth-fail-until FILE` (every request gets 401 until FILE exists).
 //! Built-in tools: `echo`, `session_count` (initialize calls seen) and
 //! `delete_count` (DELETE requests seen).
 //!
@@ -42,6 +43,8 @@ struct Cfg {
     subscribe: bool,
     status: Option<u16>,
     html_error: bool,
+    /// Answer 401 to every request while this file does not exist.
+    auth_fail_until: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -89,6 +92,7 @@ fn parse_args() -> Cfg {
             "--slow-ms" => cfg.slow_ms = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--status" => cfg.status = it.next().and_then(|v| v.parse().ok()),
             "--html-error" => cfg.html_error = true,
+            "--auth-fail-until" => cfg.auth_fail_until = Some(it.next().unwrap_or_default().into()),
             "--reject-calls" => {
                 cfg.reject_calls = it.next().and_then(|v| v.parse().ok()).unwrap_or(0)
             }
@@ -197,6 +201,11 @@ async fn handle(
     cfg: &Cfg,
     state: &Mutex<State>,
 ) -> std::io::Result<()> {
+    if let Some(path) = &cfg.auth_fail_until {
+        if !path.exists() {
+            return simple(s, "401 Unauthorized", &[], "text/plain", "unauthorized").await;
+        }
+    }
     if let Some((k, v)) = &cfg.require {
         if req.headers.get(k) != Some(v) {
             return simple(s, "401 Unauthorized", &[], "text/plain", "unauthorized").await;

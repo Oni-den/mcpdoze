@@ -66,9 +66,66 @@ pub struct MockServerSpec {
     structured: bool,
     read_only: Option<Vec<String>>,
     verbose_descriptions: bool,
+    state_dir: Option<PathBuf>,
+    fail_starts: Option<u64>,
+    fail_always: bool,
+    slow_first_start_ms: Option<u64>,
+    list_delay_ms: Option<u64>,
+    crash_on_tool: Option<String>,
+    crash_once: bool,
+    tool_error: Option<String>,
+    big_output_schema: Option<u64>,
 }
 
 impl MockServerSpec {
+    /// Counts launches in `dir/launches` so a knob can depend on the launch
+    /// number. Required by `fail_starts`, `slow_first_start_ms` and `crash_once`.
+    pub fn state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
+        self
+    }
+    /// The first `n` launches print `Error: Cannot find module 'example-missing'`
+    /// to stderr and exit 1 (needs `state_dir`).
+    pub fn fail_starts(mut self, n: u64) -> Self {
+        self.fail_starts = Some(n);
+        self
+    }
+    /// Every launch fails the way `fail_starts` does.
+    pub fn fail_always(mut self) -> Self {
+        self.fail_always = true;
+        self
+    }
+    /// Delay the start of launch 1 only by `ms` (needs `state_dir`).
+    pub fn slow_first_start_ms(mut self, ms: u64) -> Self {
+        self.slow_first_start_ms = Some(ms);
+        self
+    }
+    /// Delay each `tools/list` answer by `ms`.
+    pub fn list_delay_ms(mut self, ms: u64) -> Self {
+        self.list_delay_ms = Some(ms);
+        self
+    }
+    /// The process exits without replying while a call to tool `name` is in
+    /// flight. Combine with `crash_once` for launch 1 only.
+    pub fn crash_on_tool(mut self, name: &str) -> Self {
+        self.crash_on_tool = Some(name.into());
+        self
+    }
+    /// Restrict the `crash_on_tool` crash to launch 1 (needs `state_dir`).
+    pub fn crash_once(mut self) -> Self {
+        self.crash_once = true;
+        self
+    }
+    /// Tool `fail` returns `isError: true` with `text` as its only content.
+    pub fn tool_error(mut self, text: &str) -> Self {
+        self.tool_error = Some(text.into());
+        self
+    }
+    /// Pads every tool's `outputSchema` to at least `bytes` serialised bytes.
+    pub fn big_output_schema(mut self, bytes: u64) -> Self {
+        self.big_output_schema = Some(bytes);
+        self
+    }
     /// Tool `exit` exits the process with `code` without replying. With
     /// `exit_after`, every call from that index on exits instead.
     pub fn exit_code(mut self, code: i32) -> Self {
@@ -312,6 +369,35 @@ impl MockServerSpec {
         if let Some(v) = &self.read_only {
             kv("--read-only", v.join(","));
         }
+        if let Some(v) = &self.state_dir {
+            kv("--state-dir", v.to_string_lossy().into_owned());
+        }
+        if let Some(v) = self.fail_starts {
+            kv("--fail-starts", v.to_string());
+        }
+        if let Some(v) = self.slow_first_start_ms {
+            kv("--slow-first-start", v.to_string());
+        }
+        if let Some(v) = self.list_delay_ms {
+            kv("--list-delay-ms", v.to_string());
+        }
+        if let Some(v) = &self.crash_on_tool {
+            kv("--crash-on-tool", v.clone());
+        }
+        if let Some(v) = &self.tool_error {
+            kv("--tool-error", v.clone());
+        }
+        if let Some(v) = self.big_output_schema {
+            kv("--big-output-schema", v.to_string());
+        }
+        for (on, flag) in [
+            (self.fail_always, "--fail-always"),
+            (self.crash_once, "--crash-once"),
+        ] {
+            if on {
+                a.push(flag.to_string());
+            }
+        }
         for (on, flag) in [
             (self.garbage_on_start, "--garbage-on-start"),
             (self.sampling_request, "--sampling-request"),
@@ -412,6 +498,14 @@ impl MockHttpSpec {
     /// Answer every `tools/call` with HTTP status `code` and a plain-text body.
     pub fn status(mut self, code: u16) -> Self {
         self.args.extend(["--status".into(), code.to_string()]);
+        self
+    }
+    /// Answer every request with 401 until the file at `path` exists.
+    pub fn auth_fail_until(mut self, path: impl Into<PathBuf>) -> Self {
+        self.args.extend([
+            "--auth-fail-until".into(),
+            path.into().to_string_lossy().into_owned(),
+        ]);
         self
     }
 

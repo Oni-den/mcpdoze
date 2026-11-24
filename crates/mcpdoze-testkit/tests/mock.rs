@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use mcpdoze_core::backend::BackendSpec;
+use mcpdoze_core::router::{MemoryCatalog, Router};
 use mcpdoze_testkit::{notification, parse_line, request, MockHttpSpec, MockServerSpec};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[path = "support/harness.rs"]
+mod harness;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mock-mcp-stdio");
 const HTTP_BIN: &str = env!("CARGO_BIN_EXE_mock-mcp-http");
@@ -671,4 +677,218 @@ async fn status_answers_tool_calls_with_that_code() {
     let (status, _, text) = raw_post(server.port(), &call).await;
     assert!(status.starts_with("HTTP/1.1 429"));
     assert_eq!(text, "mock error 429");
+}
+
+/// Runs the stdio mock once without input and returns its exit status and stderr.
+fn run_and_capture(spec: &MockServerSpec) -> (std::process::ExitStatus, String) {
+    let out = spec
+        .clone()
+        .program(BIN)
+        .command()
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Seconds from spawn until the first answer to `initialize`.
+fn time_to_first_answer(spec: MockServerSpec) -> Duration {
+    let mut m = Mock::start(spec);
+    let t = Instant::now();
+    m.send(request(
+        1,
+        "initialize",
+        json!({"protocolVersion":"2025-11-25"}),
+    ));
+    m.msg();
+    t.elapsed()
+}
+
+#[test]
+fn state_dir_and_fail_starts_fail_the_first_launch_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = MockServerSpec::new().state_dir(dir.path()).fail_starts(1);
+    let (status, stderr) = run_and_capture(&spec);
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        stderr.contains("Error: Cannot find module 'example-missing'"),
+        "{stderr}"
+    );
+    let mut m = Mock::start(spec);
+    let r = m.handshake();
+    assert_eq!(r["id"], 1);
+    assert!(r.get("result").is_some(), "{r}");
+    let count = std::fs::read_to_string(dir.path().join("launches")).unwrap();
+    assert_eq!(count.trim(), "2");
+}
+
+#[test]
+fn fail_always_fails_every_launch() {
+    let spec = MockServerSpec::new().fail_always();
+    for _ in 0..2 {
+        let (status, stderr) = run_and_capture(&spec);
+        assert_eq!(status.code(), Some(1));
+        assert!(
+            stderr.contains("Error: Cannot find module 'example-missing'"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn slow_first_start_ms_delays_launch_one_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = MockServerSpec::new()
+        .state_dir(dir.path())
+        .slow_first_start_ms(2000);
+    let first = time_to_first_answer(spec.clone());
+    let second = time_to_first_answer(spec);
+    assert!(
+        first >= Duration::from_millis(1900),
+        "first launch {first:?}"
+    );
+    assert!(
+        second < Duration::from_millis(1500),
+        "second launch {second:?}"
+    );
+}
+
+#[test]
+fn list_delay_ms_delays_tools_list() {
+    let mut m = Mock::start(MockServerSpec::new().list_delay_ms(1000));
+    m.handshake();
+    let t = Instant::now();
+    m.send(request(2, "tools/list", json!({})));
+    let r = m.msg();
+    assert!(r["result"]["tools"].is_array(), "{r}");
+    assert!(
+        t.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn crash_on_tool_with_crash_once_exits_on_launch_one_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = MockServerSpec::new()
+        .state_dir(dir.path())
+        .tools(&["echo"])
+        .crash_on_tool("echo")
+        .crash_once();
+    let mut m = Mock::start(spec.clone());
+    m.handshake();
+    m.send(request(
+        2,
+        "tools/call",
+        json!({"name":"echo","arguments":{"text":"x"}}),
+    ));
+    // The process exits without replying, so the output stream closes.
+    assert!(m.rx.recv_timeout(Duration::from_secs(10)).is_err());
+    let mut m2 = Mock::start(spec);
+    m2.handshake();
+    m2.send(request(
+        3,
+        "tools/call",
+        json!({"name":"echo","arguments":{"text":"y"}}),
+    ));
+    let r = m2.msg();
+    assert_eq!(r["id"], 3);
+    assert!(r.get("result").is_some(), "{r}");
+}
+
+#[test]
+fn tool_error_makes_fail_return_is_error() {
+    let mut m = Mock::start(MockServerSpec::new().tool_error("example failure text"));
+    m.handshake();
+    m.send(request(2, "tools/list", json!({})));
+    let listed = m.msg();
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"fail"), "{names:?}");
+    m.send(request(
+        3,
+        "tools/call",
+        json!({"name":"fail","arguments":{}}),
+    ));
+    let r = m.msg();
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert_eq!(r["result"]["content"][0]["text"], "example failure text");
+}
+
+#[test]
+fn big_output_schema_pads_every_tool_output_schema() {
+    let mut m = Mock::start(
+        MockServerSpec::new()
+            .tools(&["echo"])
+            .big_output_schema(4096),
+    );
+    m.handshake();
+    m.send(request(2, "tools/list", json!({})));
+    let r = m.msg();
+    let tools = r["result"]["tools"].as_array().unwrap();
+    assert!(!tools.is_empty());
+    for t in tools {
+        let len = t["outputSchema"].to_string().len();
+        assert!(
+            len >= 4096,
+            "tool {} outputSchema is {len} bytes",
+            t["name"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn auth_fail_until_rejects_until_the_file_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("authorised");
+    let server = MockHttpSpec::new()
+        .program(HTTP_BIN)
+        .auth_fail_until(marker.clone())
+        .spawn()
+        .await
+        .unwrap();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-11-25"}})
+    .to_string();
+    let (status, _, text) = raw_post(server.port(), &init).await;
+    assert_eq!(status, "HTTP/1.1 401 Unauthorized");
+    assert_eq!(text, "unauthorized");
+    std::fs::write(&marker, "").unwrap();
+    let (status, _, _) = raw_post(server.port(), &init).await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+}
+
+#[tokio::test]
+async fn stateless_client_sends_no_session_header() {
+    let spec = MockServerSpec::new().tools(&["echo"]);
+    let router = Router::with(Arc::new(MemoryCatalog::default()), harness::tuning());
+    let backend = BackendSpec::new(BIN, spec.args())
+        .idle_ttl(Duration::from_secs(30))
+        .start_timeout(Duration::from_secs(20));
+    router.register("mock", "m", backend).unwrap();
+    let broker = harness::Broker::start(router).await;
+    let client = harness::Client::stateless(broker.addr, "stateless-test/1.0");
+    let reply = client.call(1, "echo", json!({"text":"hi"})).await;
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("hi"), "{reply}");
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name":"test","version":"0"}
+    });
+    let resp = client
+        .post(json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"m__echo","arguments":{"text":"again"},"_meta":meta}}))
+        .await;
+    assert_eq!(resp.status, 200, "{resp:?}");
+    assert!(resp.header("mcp-session-id").is_none(), "{resp:?}");
+    broker.finish().await;
 }

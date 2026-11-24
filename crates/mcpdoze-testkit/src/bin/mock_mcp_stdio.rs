@@ -11,10 +11,18 @@
 //! Part A knobs: `--big-items N` (tool `big`), `--structured` (tool `structured`
 //! with an output schema), `--read-only TOOLS` (`readOnlyHint`),
 //! `--verbose-descriptions`. Tools `counter` and `write` are enabled via `--tools`.
+//! Failure-path knobs: `--state-dir DIR` counts launches in `DIR/launches`;
+//! `--fail-starts N` (launches 1..=N) and `--fail-always` print
+//! `Error: Cannot find module 'example-missing'` to stderr and exit 1;
+//! `--slow-first-start MS` delays launch 1; `--list-delay-ms MS` delays
+//! `tools/list`; `--crash-on-tool NAME` exits while that call is in flight
+//! (`--crash-once`: on launch 1 only); `--tool-error TEXT` makes tool `fail`
+//! return `isError: true`; `--big-output-schema BYTES` pads every `outputSchema`.
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -63,6 +71,24 @@ struct Config {
     structured: bool,
     read_only: Option<Vec<String>>,
     verbose: bool,
+    /// Directory holding the launch counter (`--state-dir`).
+    state_dir: Option<PathBuf>,
+    /// Launches 1..=N fail to start (`--fail-starts`).
+    fail_starts: Option<u64>,
+    /// Every launch fails to start (`--fail-always`).
+    fail_always: bool,
+    /// Start delay on launch 1 only, in ms (`--slow-first-start`).
+    slow_first_start_ms: u64,
+    /// Delay before answering `tools/list`, in ms (`--list-delay-ms`).
+    list_delay_ms: u64,
+    /// Tool whose call exits the process mid-call (`--crash-on-tool`).
+    crash_on_tool: Option<String>,
+    /// The `--crash-on-tool` crash happens on launch 1 only (`--crash-once`).
+    crash_once: bool,
+    /// Text of the `fail` tool's `isError` result (`--tool-error`).
+    tool_error: Option<String>,
+    /// Minimum serialised size of every tool's `outputSchema` (`--big-output-schema`).
+    big_output_schema: Option<usize>,
 }
 
 /// One `--script` step: matches a request by method (and tool name for
@@ -112,6 +138,8 @@ struct State {
     subs: Mutex<HashSet<String>>,
     subscribes: AtomicU64,
     unsubscribes: AtomicU64,
+    /// This process's 1-based launch number (0 without `--state-dir`).
+    launch: u64,
 }
 
 impl State {
@@ -171,6 +199,9 @@ impl State {
         }
         if self.cfg.structured {
             extra.push("structured");
+        }
+        if self.cfg.tool_error.is_some() {
+            extra.push("fail");
         }
         for n in extra {
             if !t.iter().any(|x| x == n) {
@@ -288,6 +319,15 @@ fn parse_args() -> Result<Option<Config>, String> {
         structured: false,
         read_only: None,
         verbose: false,
+        state_dir: None,
+        fail_starts: None,
+        fail_always: false,
+        slow_first_start_ms: 0,
+        list_delay_ms: 0,
+        crash_on_tool: None,
+        crash_once: false,
+        tool_error: None,
+        big_output_schema: None,
     };
     let list = |s: String| -> Vec<String> {
         s.split(',')
@@ -343,15 +383,53 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--structured" => c.structured = true,
             "--read-only" => c.read_only = Some(list(val()?)),
             "--verbose-descriptions" => c.verbose = true,
+            "--state-dir" => c.state_dir = Some(PathBuf::from(val()?)),
+            "--fail-starts" => c.fail_starts = Some(num(val()?)?),
+            "--fail-always" => c.fail_always = true,
+            "--slow-first-start" => c.slow_first_start_ms = num(val()?)?,
+            "--list-delay-ms" => c.list_delay_ms = num(val()?)?,
+            "--crash-on-tool" => c.crash_on_tool = Some(val()?),
+            "--crash-once" => c.crash_once = true,
+            "--tool-error" => c.tool_error = Some(val()?),
+            "--big-output-schema" => c.big_output_schema = Some(num(val()?)? as usize),
             "--sleep-forever" => return Ok(None),
             other => return Err(format!("unknown flag {other}")),
         }
+    }
+    let needs_dir = c.fail_starts.is_some() || c.slow_first_start_ms > 0 || c.crash_once;
+    if needs_dir && c.state_dir.is_none() {
+        return Err("--fail-starts, --slow-first-start and --crash-once need --state-dir".into());
+    }
+    if c.crash_once && c.crash_on_tool.is_none() {
+        return Err("--crash-once needs --crash-on-tool".into());
     }
     Ok(Some(c))
 }
 
 fn id_key(id: &Value) -> String {
     id.to_string()
+}
+
+/// Sets the schema's `description` to filler so its serialised size is at least `bytes`.
+fn pad_schema(schema: &mut Value, bytes: usize) {
+    schema["description"] = json!("");
+    let base = schema.to_string().len();
+    schema["description"] = json!("x".repeat(bytes.saturating_sub(base)));
+}
+
+/// Counts this launch in `DIR/launches` and returns its 1-based number
+/// (0 when no state directory is given).
+fn claim_launch(dir: Option<&PathBuf>) -> Result<u64, String> {
+    let Some(dir) = dir else { return Ok(0) };
+    std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
+    let file = dir.join("launches");
+    let previous = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let launch = previous + 1;
+    std::fs::write(&file, launch.to_string()).map_err(|e| format!("state dir: {e}"))?;
+    Ok(launch)
 }
 
 fn text_result(text: String, structured: Value) -> Value {
@@ -378,6 +456,12 @@ fn handle_call(st: Arc<State>, id: Value, params: Value) {
     }
     let tool = params["name"].as_str().unwrap_or("").to_string();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    if st.cfg.crash_on_tool.as_deref() == Some(tool.as_str())
+        && (!st.cfg.crash_once || st.launch == 1)
+    {
+        st.log("crashing on tool");
+        std::process::exit(3);
+    }
     if st.cfg.stderr_leak {
         let env: Vec<String> = std::env::vars()
             .filter(|(k, _)| k.starts_with("MCPDOZE_TEST_"))
@@ -524,6 +608,10 @@ fn handle_call(st: Arc<State>, id: Value, params: Value) {
             let value = st.counter.fetch_add(1, Ordering::SeqCst) + 1;
             text_result(value.to_string(), json!({"tool":"counter","value":value}))
         }
+        "fail" if st.cfg.tool_error.is_some() => {
+            let text = st.cfg.tool_error.clone().unwrap_or_default();
+            json!({"content":[{"type":"text","text":text}],"isError":true})
+        }
         name => text_result(args.to_string(), json!({"tool":name})),
     };
     if st.cfg.oversize {
@@ -574,6 +662,14 @@ fn tools_list(st: &State) -> Value {
                 t["outputSchema"] = json!({"type":"object",
                     "properties":{"tool":{"type":"string"},"value":{"type":"integer"}},
                     "required":["tool","value"]});
+            }
+            if let Some(bytes) = st.cfg.big_output_schema {
+                let mut schema = t
+                    .get("outputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type":"object"}));
+                pad_schema(&mut schema, bytes);
+                t["outputSchema"] = schema;
             }
             t
         })
@@ -676,7 +772,17 @@ fn dispatch(st: &Arc<State>, method: &str, id: Value, params: Value) {
                 "serverInfo":{"name":st.cfg.name,"version":"0.0.1"}}));
         }
         "ping" => reply(json!({})),
-        "tools/list" => reply(tools_list(st)),
+        "tools/list" => {
+            if st.cfg.list_delay_ms > 0 {
+                let st = st.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(st.cfg.list_delay_ms));
+                    st.send(&json!({"jsonrpc":"2.0","id":id,"result":tools_list(&st)}));
+                });
+            } else {
+                reply(tools_list(st));
+            }
+        }
         "prompts/list" => {
             let prompts: Vec<Value> = st
                 .cfg
@@ -769,6 +875,20 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let launch = match claim_launch(cfg.state_dir.as_ref()) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("mock-mcp-stdio: {e}");
+            std::process::exit(2);
+        }
+    };
+    if cfg.slow_first_start_ms > 0 && launch == 1 {
+        std::thread::sleep(Duration::from_millis(cfg.slow_first_start_ms));
+    }
+    if cfg.fail_always || cfg.fail_starts.is_some_and(|n| launch <= n) {
+        eprintln!("Error: Cannot find module 'example-missing'");
+        std::process::exit(1);
+    }
     if cfg.startup_delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(cfg.startup_delay_ms));
     }
@@ -789,6 +909,7 @@ fn main() {
         subs: Mutex::new(HashSet::new()),
         subscribes: AtomicU64::new(0),
         unsubscribes: AtomicU64::new(0),
+        launch,
     });
     if st.cfg.garbage {
         let mut o = st.out.lock().unwrap();
