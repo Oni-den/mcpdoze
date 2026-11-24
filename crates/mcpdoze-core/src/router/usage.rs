@@ -14,8 +14,8 @@ use crate::backend::jsonrpc;
 use crate::backend::stdio::lock;
 use crate::backend::{Conn, Instance, LifecycleEvent};
 use crate::stats::{
-    self, CallEvent, CallKind, Event, InstanceMeasure, SampleInput, SessionEvent, SpawnEvent,
-    Stats, UnloadEvent,
+    self, CallEvent, CallKind, ConfiguredServer, Event, InstanceMeasure, SampleInput, SessionEvent,
+    SpawnEvent, Stats, UnloadEvent,
 };
 
 /// What [`Router::forward`](super::Router) learned about one call.
@@ -55,6 +55,8 @@ pub(super) struct CallExtras {
     pub(super) opt: Vec<String>,
     /// Served from the result cache.
     pub(super) cached: bool,
+    /// The call was retried once after a backend crash.
+    pub(super) retried: bool,
 }
 
 /// A call being measured: created before forwarding, finished once the
@@ -105,6 +107,10 @@ fn classify_fail(resp: &Value) -> Option<String> {
     } else if code == jsonrpc::BACKEND_UNAVAILABLE {
         if msg.contains("(call_timeout)") {
             "stalled"
+        } else if msg.contains("(config_error)") {
+            "config_error"
+        } else if msg.contains("(http_auth)") {
+            "http_auth"
         } else if msg.contains("connection closed") {
             "crash_in_flight"
         } else if msg.contains("; retry in ") {
@@ -116,6 +122,14 @@ fn classify_fail(resp: &Value) -> Option<String> {
         "rpc_error"
     };
     Some(kind.to_owned())
+}
+
+/// Text of the first text block of a tool result (never stored).
+fn first_text(resp: &Value) -> Option<&str> {
+    resp["result"]["content"]
+        .as_array()?
+        .iter()
+        .find_map(|b| b["text"].as_str())
 }
 
 impl CallStart {
@@ -177,6 +191,16 @@ impl Router {
             }
         }
         let sessions = self.session_count();
+        let stateless_clients = self.clients.live(self.session_idle_timeout());
+        let configured: Vec<ConfiguredServer> = self
+            .servers()
+            .iter()
+            .map(|s| ConfiguredServer {
+                name: s.name.clone(),
+                scope: s.scope(),
+                local: s.instance.spec().http.is_none(),
+            })
+            .collect();
         tokio::task::spawn_blocking(move || {
             let instances = conns
                 .into_iter()
@@ -194,7 +218,9 @@ impl Router {
                 broker: crate::proctree::self_memory(),
                 sessions,
                 instances,
-                ..SampleInput::default()
+                clients: sessions + stateless_clients,
+                stateless_clients,
+                configured,
             }
         })
         .await
@@ -267,10 +293,10 @@ impl Router {
         resp: &Value,
         extras: CallExtras,
     ) {
-        let session_key = if session.is_ephemeral() {
-            stats::STATELESS_SESSION
-        } else {
-            stats::session_key(session.id())
+        let session_key = match session.client_key() {
+            Some(k) => k,
+            None if session.is_ephemeral() => stats::STATELESS_SESSION,
+            None => stats::session_key(session.id()),
         };
         let sent = stats::json_len(resp);
         let bytes_out = extras.raw_bytes.unwrap_or(sent);
@@ -280,6 +306,9 @@ impl Router {
         });
         let error_code = resp["error"]["code"].as_i64();
         let tool_error = resp["result"]["isError"] == Value::Bool(true);
+        let error_class = tool_error
+            .then(|| first_text(resp))
+            .map(|t| stats::error_class::classify(t.unwrap_or("")).to_owned());
         let debug = st.debug();
         let ms = |d: Duration| d.as_millis() as u64;
         st.record(Event::Call(CallEvent {
@@ -313,8 +342,9 @@ impl Router {
             opt: extras.opt,
             cached: extras.cached,
             dup,
+            error_class,
+            retried: extras.retried,
             session: Some(session_key),
-            ..CallEvent::default()
         }));
     }
 }
@@ -342,5 +372,38 @@ impl Router {
             out.insert(server.name.clone(), stats::json_len(&Value::Array(tools)));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fail(msg: &str) -> Option<String> {
+        classify_fail(&json!({"error": {"code": jsonrpc::BACKEND_UNAVAILABLE, "message": msg}}))
+    }
+
+    #[test]
+    fn classify_fail_order() {
+        let k = |m| fail(m).unwrap();
+        assert_eq!(
+            k("backend did not answer within 5 s (call_timeout)"),
+            "stalled"
+        );
+        assert_eq!(
+            k("backend cannot start (config_error): x; retry in 3 s"),
+            "config_error"
+        );
+        assert_eq!(
+            k("backend authentication failed (http_auth): x"),
+            "http_auth"
+        );
+        assert_eq!(k("backend connection closed"), "crash_in_flight");
+        assert_eq!(
+            k("backend unavailable: x; retry in 2 s"),
+            "backoff_rejected"
+        );
+        assert_eq!(k("backend unavailable"), "backend_unavailable");
     }
 }

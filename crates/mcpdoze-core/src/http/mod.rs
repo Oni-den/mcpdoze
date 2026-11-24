@@ -256,6 +256,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 async fn post_mcp(
     State(router): State<Arc<Router>>,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
@@ -281,7 +282,14 @@ async fn post_mcp(
     }
     let version = header_str(&headers, VERSION_HEADER);
     // 2026-07-28 lane: classified by the body's _meta version key.
+    // Statistics only: the peer address and `User-Agent` (never
+    // `X-Forwarded-For`) give a stateless client an in-memory key.
+    let client_key = router.client_key(
+        peer.as_ref().map(|p| p.0 .0.ip()),
+        header_str(&headers, "user-agent"),
+    );
     if modern::is_modern(&msg) {
+        router.note_client(client_key);
         return modern::post(router, &uri, &headers, msg).await;
     }
     if version == Some(MODERN_PROTOCOL_VERSION) {
@@ -344,7 +352,7 @@ async fn post_mcp(
         },
         None => match version {
             // Stateless client: one ephemeral session for this request.
-            Some(v) => router.ephemeral_session(v),
+            Some(v) => router.ephemeral_session_for(v, client_key),
             None => {
                 return rpc_error(
                     StatusCode::BAD_REQUEST,

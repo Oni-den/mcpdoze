@@ -68,6 +68,8 @@ pub struct Session {
     pub(super) id: String,
     protocol_version: String,
     ephemeral: bool,
+    /// In-memory key of a stateless client (never logged).
+    pub(super) client_key: Option<u64>,
     era: Mutex<Era>,
     pub(super) inflight: Mutex<HashMap<String, oneshot::Sender<()>>>,
     outbox: Mutex<Outbox>,
@@ -118,6 +120,7 @@ impl Session {
             id: random_id(),
             protocol_version: protocol_version.to_owned(),
             ephemeral,
+            client_key: None,
             era: Mutex::new(Era::default()),
             end_hooks: Mutex::new(Vec::new()),
             inflight: Mutex::new(HashMap::new()),
@@ -307,6 +310,11 @@ impl Session {
     /// True for a per-request session of a stateless client.
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral
+    }
+
+    /// In-memory key of a stateless client, when known.
+    pub fn client_key(&self) -> Option<u64> {
+        self.client_key
     }
 
     /// Requests of this session currently forwarded to a backend.

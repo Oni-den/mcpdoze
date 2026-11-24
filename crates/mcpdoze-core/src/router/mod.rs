@@ -65,6 +65,7 @@
 
 mod batch;
 pub mod catalog;
+mod clients;
 mod events;
 mod forward;
 mod lists;
@@ -194,6 +195,13 @@ pub fn scope_name(s: Scope) -> &'static str {
         Scope::PerCwd => "per-cwd",
         Scope::PerSession => "per-session",
     }
+}
+
+/// A random per-run salt for client keys.
+fn random_salt() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("OS random number generator unavailable");
+    u64::from_be_bytes(b)
 }
 
 /// A registered backend server.
@@ -435,6 +443,10 @@ pub struct Router {
     subs: subs::Subscriptions,
     /// 2026-07-28 sessions of requests and listen streams in progress.
     live: Mutex<HashMap<String, Weak<Session>>>,
+    /// Live stateless clients (statistics only).
+    clients: clients::ClientTable,
+    /// Per-run random salt of the client keys (memory only).
+    client_salt: u64,
     /// Statistics log, when enabled.
     stats: RwLock<Option<Arc<crate::stats::Stats>>>,
     /// Failure diagnostics recorder and level, when set.
@@ -493,6 +505,8 @@ impl Router {
             next_client_id: AtomicU64::new(1),
             subs: subs::Subscriptions::default(),
             live: Mutex::new(HashMap::new()),
+            clients: clients::ClientTable::default(),
+            client_salt: random_salt(),
             stats: RwLock::new(None),
             diag: RwLock::new(None),
             diag_secrets: RwLock::new(Vec::new()),
@@ -1087,6 +1101,31 @@ impl Router {
     /// A session for one request of a stateless client; not stored.
     pub fn ephemeral_session(&self, protocol_version: &str) -> Arc<Session> {
         Arc::new(Session::new(protocol_version, true))
+    }
+
+    /// The in-memory key of a stateless client from its peer address and
+    /// `User-Agent` (0 when both are unknown). Never logged.
+    pub fn client_key(&self, ip: Option<std::net::IpAddr>, user_agent: Option<&str>) -> u64 {
+        crate::stats::client_key(self.client_salt, ip, user_agent)
+    }
+
+    /// Notes a request of the stateless client `client_key` (0 is ignored).
+    /// True when the client was not live before.
+    pub fn note_client(&self, client_key: u64) -> bool {
+        client_key != crate::stats::STATELESS_SESSION
+            && self.clients.touch(client_key, self.session_idle_timeout())
+    }
+
+    /// A session for one request of a stateless client identified by
+    /// `client_key` (see [`Router::client_key`]); not stored. Key 0 behaves
+    /// like [`Router::ephemeral_session`].
+    pub fn ephemeral_session_for(&self, protocol_version: &str, client_key: u64) -> Arc<Session> {
+        let mut s = Session::new(protocol_version, true);
+        if client_key != crate::stats::STATELESS_SESSION {
+            self.note_client(client_key);
+            s.client_key = Some(client_key);
+        }
+        Arc::new(s)
     }
 
     /// Looks up a stored session.

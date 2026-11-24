@@ -512,6 +512,7 @@ impl Router {
                     raw_bytes,
                     opt: vec![optimize::cache::TAG_CACHE.to_owned()],
                     cached: true,
+                    ..CallExtras::default()
                 };
                 rec.finish(self, session, server, &resp, extras);
             }
