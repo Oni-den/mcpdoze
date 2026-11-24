@@ -447,11 +447,13 @@ async fn call_at_ttl_expiry_succeeds() {
     .await;
 }
 
-/// (f) A crash fails the in-flight call; after the backoff a call succeeds.
+/// (f) A crash fails the in-flight call. The first crash after a healthy run
+/// has no wait: the next call restarts at once. A repeated crash backs off,
+/// and the call after the wait succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crash_fails_call_then_recovers_after_backoff() {
     with_timeout(async {
-        // A backoff long enough that the fail-fast call below always lands
+        // A backoff long enough that the refused call below always lands
         // inside it, even on a slow runner.
         let backoff = Duration::from_secs(2);
         let b = Broker::one_tuned(
@@ -466,27 +468,34 @@ async fn crash_fails_call_then_recovers_after_backoff() {
         .await;
         let c = Client::init(b.addr).await;
         let p1 = pid_of(&c.call(1, "pid", json!({})).await);
+        // Launch 1 exits while call 2 is in flight: that call fails.
         let r = c.call(2, "pid", json!({})).await;
         assert_eq!(r["id"], 2);
         assert_eq!(r["error"]["code"], -32000, "{r}");
-        wait_until("failed state", Duration::from_secs(5), || {
-            b.inst().state() == StateKind::Failed
-        })
-        .await;
-        // During the backoff calls fail fast without spawning.
-        let r = c.call(3, "pid", json!({})).await;
-        assert!(r.get("error").is_some(), "{r}");
-        assert_eq!(b.inst().spawn_count(), 1);
         wait_until("old pid gone", Duration::from_secs(10), || !alive(p1)).await;
-        // The backoff started before the state was observed as Failed.
-        sleep(backoff + Duration::from_millis(100)).await;
-        let r = c.call(4, "pid", json!({})).await;
-        let p2 = pid_of(&r);
+        // First crash after a healthy run: zero wait, the next call succeeds.
+        let p2 = pid_of(&c.call(3, "pid", json!({})).await);
         assert_ne!(p1, p2);
         assert_eq!(b.inst().spawn_count(), 2);
-        assert_eq!(b.inst().failures(), 1);
+        // Launch 2 exits on its second call: a repeated crash backs off.
+        let r = c.call(4, "pid", json!({})).await;
+        assert_eq!(r["error"]["code"], -32000, "{r}");
+        wait_until("second old pid gone", Duration::from_secs(10), || {
+            !alive(p2)
+        })
+        .await;
+        let r = c.call(5, "pid", json!({})).await;
+        let msg = r["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("; retry in "), "{r}");
+        assert_eq!(b.inst().spawn_count(), 2);
+        // The backoff started before the refusal was observed, so waiting
+        // the full backoff plus a margin is enough.
+        sleep(backoff + Duration::from_millis(100)).await;
+        let p3 = pid_of(&c.call(6, "pid", json!({})).await);
+        assert_ne!(p2, p3);
+        assert_eq!(b.inst().spawn_count(), 3);
         b.finish().await;
-        assert!(!alive(p2));
+        assert!(!alive(p3));
     })
     .await;
 }

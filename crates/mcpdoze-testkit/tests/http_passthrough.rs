@@ -112,7 +112,11 @@ async fn headers_are_injected_and_missing_header_errors_cleanly() {
         let resp = call(&r, &s, 1, "m__echo").await;
         assert_eq!(resp["error"]["code"], jsonrpc::BACKEND_UNAVAILABLE);
         let msg = resp["error"]["message"].as_str().unwrap();
-        assert!(msg.contains("rejected"), "{msg}");
+        assert!(
+            msg.starts_with("backend authentication failed (http_auth): "),
+            "{msg}"
+        );
+        assert!(msg.contains("upstream answered HTTP 401"), "{msg}");
         r.shutdown().await;
     })
     .await;
