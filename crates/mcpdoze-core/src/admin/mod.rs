@@ -113,13 +113,17 @@ struct Applied {
 }
 
 impl Applied {
-    /// Same registration, ignoring `call_timeout`: changing it must not
+    /// Same registration, ignoring `call_timeout`, `start_timeout` and
+    /// `retry_read_only` (`prewarm` and `memory_limit_mb` are not in the spec): changing it must not
     /// unload a backend (it is read when the server is next registered).
     fn same_launch(&self, other: &Applied) -> bool {
         let mut a = self.spec.clone();
         let mut b = other.spec.clone();
-        a.call_timeout = None;
-        b.call_timeout = None;
+        for x in [&mut a, &mut b] {
+            x.call_timeout = None;
+            x.start_timeout = Duration::ZERO;
+            x.retry_read_only = true;
+        }
         self.prefix == other.prefix
             && a == b
             && self.catalog == other.catalog
@@ -201,7 +205,10 @@ fn build_spec(server: &ServerConfig, broker: &config::BrokerConfig) -> Result<Ba
             spec
         }
     };
-    let mut spec = spec.idle_ttl(ttl).start_timeout(broker.start_timeout);
+    let mut spec = spec
+        .idle_ttl(ttl)
+        .start_timeout(server.start_timeout_or(broker));
+    spec.retry_read_only = server.retry_read_only;
     if let Some(t) = server.call_timeout {
         spec = spec.call_timeout(t);
     }
@@ -320,6 +327,7 @@ async fn instance_status(key: String, inst: Arc<Instance>, last: &LastView) -> I
         None => (Vec::new(), Default::default()),
     };
     let last_failure = last.get(inst.name(), &key);
+    let failure = inst.failure();
     InstanceStatus {
         scope_key: key,
         state: state_name(inst.state()),
@@ -334,9 +342,12 @@ async fn instance_status(key: String, inst: Arc<Instance>, last: &LastView) -> I
         last_error: inst.last_error(),
         debug: inst.tap().level().as_str().to_owned(),
         last_failure,
-        fail_class: None,
-        last_cause: None,
-        retry_in_secs: None,
+        fail_class: failure.as_ref().map(|f| f.class.as_str().to_owned()),
+        last_cause: failure.as_ref().map(|f| f.cause.clone()),
+        retry_in_secs: failure
+            .as_ref()
+            .and_then(|f| f.retry_in)
+            .map(crate::backend::failure::whole_secs),
     }
 }
 
@@ -382,6 +393,11 @@ async fn server_status(server: &Server, last: &LastView) -> ServerStatus {
         st.failures = st.failures.max(i.failures);
         if st.last_error.is_none() {
             st.last_error = i.last_error.clone();
+        }
+        if st.fail_class.is_none() && i.fail_class.is_some() {
+            st.fail_class = i.fail_class.clone();
+            st.last_cause = i.last_cause.clone();
+            st.retry_in_secs = i.retry_in_secs;
         }
     }
     st.instances = instances;

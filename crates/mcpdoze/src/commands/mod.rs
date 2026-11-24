@@ -149,7 +149,31 @@ pub fn render_status(servers: &[ServerStatus]) -> String {
             s.restarts.to_string(),
         ]);
     }
-    t.render()
+    let mut out = t.render();
+    for s in servers {
+        if s.fail_class.is_none() && s.last_cause.is_none() {
+            continue;
+        }
+        out.push_str(&format!(
+            "{}:
+",
+            s.name
+        ));
+        if let Some(c) = &s.last_cause {
+            let class = s.fail_class.as_deref().unwrap_or("failed");
+            out.push_str(&format!(
+                "  cause: {class}: {c}
+"
+            ));
+        }
+        if let Some(n) = s.retry_in_secs {
+            out.push_str(&format!(
+                "  retry in {n} s
+"
+            ));
+        }
+    }
+    out
 }
 
 /// Renders the `list` table.
@@ -222,20 +246,7 @@ pub fn render_stats(s: &StatsResponse, period: &str) -> String {
         }
         o.push_str(&t.render());
     }
-    let m = &s.memory;
-    if m.samples == 0 {
-        o.push_str("memory: no samples yet\n");
-    } else {
-        o.push_str(&format!(
-            "memory ({} samples): broker-side avg {:.1} MB, peak {:.1} MB; \
-             estimated direct avg {:.1} MB, peak {:.1} MB\n",
-            m.samples, m.avg_actual_mb, m.peak_actual_mb, m.avg_est_direct_mb, m.peak_est_direct_mb
-        ));
-        o.push_str(&format!(
-            "saved: avg {:.1} MB, {:.1} MB-hours in total (estimate; see docs/STATS.md)\n",
-            m.avg_saved_mb, m.mb_hours_saved
-        ));
-    }
+    o.push_str(&render_memory(&s.memory));
     o.push_str(&format!(
         "sessions: {} opened, peak {} at once",
         s.sessions_opened, s.peak_sessions
@@ -244,6 +255,78 @@ pub fn render_stats(s: &StatsResponse, period: &str) -> String {
         o.push_str(&format!("; {} events dropped (queue full)", s.dropped));
     }
     o.push('\n');
+    o
+}
+
+/// The memory block of `stats` (all figures are estimates).
+fn render_memory(m: &mcpdoze_core::stats::MemorySummary) -> String {
+    if m.samples == 0 {
+        return "memory: no samples yet
+"
+        .into();
+    }
+    let mut o = String::from(
+        "memory (estimate)
+",
+    );
+    if m.samples_with_baseline == 0 {
+        o.push_str(
+            "  no baseline samples in this period
+",
+        );
+        o.push_str(&format!(
+            "  actual, broker + backends     {:.1} MB
+",
+            m.avg_actual_mb
+        ));
+        o.push_str(&format!(
+            "  lower bound (calling sessions only)  {:.1} MB
+",
+            m.avg_saved_mb
+        ));
+        return o;
+    }
+    o.push_str(&format!(
+        "  live sessions (avg)            {:.1}  (stateless clients counted by address and user agent)
+",
+        m.avg_clients
+    ));
+    o.push_str(&format!(
+        "  baseline, direct servers     {:.1} MB  sessions x every configured local server, always resident
+",
+        m.avg_baseline_mb
+    ));
+    o.push_str(&format!(
+        "  actual, broker + backends     {:.1} MB
+",
+        m.avg_actual_mb
+    ));
+    o.push_str(&format!(
+        "  saved by idle unload         {:.1} MB
+",
+        m.avg_saved_idle_mb
+    ));
+    o.push_str(&format!(
+        "  saved by sharing             {:.1} MB
+",
+        m.avg_saved_sharing_mb
+    ));
+    o.push_str(&format!(
+        "  saved total                  {:.1} MB  ({:.1} MB-hours)
+",
+        m.avg_saved_total_mb, m.mb_hours_saved_total
+    ));
+    o.push_str(&format!(
+        "  lower bound (calling sessions only)  {:.1} MB
+",
+        m.avg_lower_bound_mb
+    ));
+    o.push_str(&format!(
+        "  backends resident              {:.0}% of the time; {} servers not yet measured
+",
+        m.resident_share * 100.0,
+        m.max_unmeasured
+    ));
     o
 }
 

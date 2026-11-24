@@ -228,6 +228,7 @@ pub(super) async fn post(
     uri: &Uri,
     headers: &HeaderMap,
     msg: Value,
+    client_key: u64,
 ) -> Response {
     match jsonrpc::kind(&msg) {
         Kind::Request => {}
@@ -250,7 +251,7 @@ pub(super) async fn post(
         return resp;
     }
     let meta = msg["params"]["_meta"].clone();
-    let (session, live) = router.modern_session(&meta);
+    let (session, live) = router.modern_session_for(&meta, client_key);
     if let Some((cwd, query)) = declared_cwd(headers, uri) {
         router.note_client_cwd(&session, &cwd, query);
     }

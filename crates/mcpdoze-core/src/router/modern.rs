@@ -126,7 +126,18 @@ impl Router {
     /// tracked as live until the returned guard drops. `meta` is the
     /// request's `params._meta`.
     pub fn modern_session(&self, meta: &Value) -> (Arc<Session>, LiveGuard) {
-        let session = Arc::new(Session::new(MODERN_PROTOCOL_VERSION, true));
+        self.modern_session_for(meta, crate::stats::STATELESS_SESSION)
+    }
+
+    /// Like [`Router::modern_session`] for a client identified by
+    /// `client_key` (see [`Router::client_key`]); key 0 means unknown.
+    pub fn modern_session_for(&self, meta: &Value, client_key: u64) -> (Arc<Session>, LiveGuard) {
+        let mut session = Session::new(MODERN_PROTOCOL_VERSION, true);
+        if client_key != crate::stats::STATELESS_SESSION {
+            self.note_client(client_key);
+            session.client_key = Some(client_key);
+        }
+        let session = Arc::new(session);
         session.set_era(Era::Modern);
         session.set_log_level(meta[META_LOG_LEVEL].as_str().and_then(log_level_rank));
         lock(&self.live).insert(session.id.clone(), Arc::downgrade(&session));
@@ -258,6 +269,17 @@ fn decorate(method: &str, mut resp: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn modern_session_for_carries_the_client_key() {
+        let r = Router::new();
+        let key = r.client_key(Some("127.0.0.1".parse().unwrap()), Some("example-agent/1"));
+        assert_ne!(key, crate::stats::STATELESS_SESSION);
+        let (s, _g) = r.modern_session_for(&json!({}), key);
+        assert_eq!(s.client_key(), Some(key));
+        let (s, _g) = r.modern_session(&json!({}));
+        assert_eq!(s.client_key(), None);
+    }
 
     #[test]
     fn strips_only_reserved_meta() {

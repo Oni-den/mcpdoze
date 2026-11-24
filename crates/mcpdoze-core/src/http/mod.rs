@@ -290,7 +290,7 @@ async fn post_mcp(
     );
     if modern::is_modern(&msg) {
         router.note_client(client_key);
-        return modern::post(router, &uri, &headers, msg).await;
+        return modern::post(router, &uri, &headers, msg, client_key).await;
     }
     if version == Some(MODERN_PROTOCOL_VERSION) {
         if kind != Kind::Request {

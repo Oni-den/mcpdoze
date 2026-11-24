@@ -693,6 +693,80 @@ async fn config_write_back_and_reload() {
     .await;
 }
 
+/// A failed server reports its class, cause and retry time in `/status`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_server_status_has_class_cause_and_retry() {
+    with_timeout(async {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        let text = format!(
+            "{}
+[servers.broken]
+transport = \"stdio\"
+command = \"example-no-such-command-9f3\"
+idle_ttl = \"30s\"
+",
+            broker_toml(dir.path())
+        );
+        write_file(&cfg, &text);
+        let (d, api) = start_daemon(&cfg, false).await;
+        let r = api.tool("broken__anything").await;
+        assert!(
+            r.get("error").is_some() || r["result"]["isError"] == true,
+            "{r}"
+        );
+        let st = api.status_of("broken").await.expect("status");
+        let class = st["fail_class"].as_str().expect("fail_class");
+        assert!(["config_error", "spawn_failed"].contains(&class), "{st}");
+        assert!(
+            !st["last_cause"].as_str().unwrap_or_default().is_empty(),
+            "{st}"
+        );
+        assert!(st["retry_in_secs"].as_u64().unwrap() >= 1, "{st}");
+        assert_eq!(st["instances"][0]["fail_class"], st["fail_class"], "{st}");
+        d.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+/// Changing `start_timeout` or `retry_read_only` on reload keeps the backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_timeout_change_keeps_the_pid() {
+    with_timeout(async {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        let base = format!(
+            "{}
+{}",
+            broker_toml(dir.path()),
+            mock_server_toml("alpha", &MockServerSpec::new().tools(&["pid"]))
+        );
+        write_file(
+            &cfg,
+            &format!(
+                "{base}start_timeout = \"20s\"
+"
+            ),
+        );
+        let (d, api) = start_daemon(&cfg, false).await;
+        let p1 = pid_of(&api.tool("alpha__pid").await);
+        write_file(
+            &cfg,
+            &format!(
+                "{base}start_timeout = \"40s\"
+retry_read_only = false
+"
+            ),
+        );
+        let r = api.ok("POST", "/admin/v1/reload", None).await;
+        assert_eq!(r["changed"], json!([]), "{r}");
+        assert!(alive(p1));
+        assert_eq!(pid_of(&api.tool("alpha__pid").await), p1);
+        d.shutdown().await.unwrap();
+    })
+    .await;
+}
+
 /// The file watcher picks up an added server without any admin call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hot_reload_adds_server() {

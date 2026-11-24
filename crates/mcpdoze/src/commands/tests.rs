@@ -601,8 +601,82 @@ fn stats_rendering() {
         out.contains("10.0") && out.contains("20.0") && out.contains("idle:2"),
         "{out}"
     );
-    assert!(out.contains("3.5 MB-hours"), "{out}");
+    assert!(out.contains("no baseline samples"), "{out}");
     assert!(out.contains("1 events dropped"), "{out}");
+}
+
+#[test]
+fn status_prints_cause_and_retry_under_failed_server() {
+    let mut r = status_row("broken", false);
+    r.state = "failed".into();
+    r.last_error = Some("start failed".into());
+    r.fail_class = Some("config_error".into());
+    r.last_cause = Some("cannot find module".into());
+    r.retry_in_secs = Some(30);
+    let t = render_status(&[r, status_row("fine", true)]);
+    assert!(t.contains(
+        "broken:
+  cause: config_error: cannot find module
+  retry in 30 s
+"
+    ));
+    assert!(!t.contains("fine:"));
+}
+
+#[test]
+fn stats_memory_block_golden() {
+    use mcpdoze_core::stats::{MemorySummary, Summary};
+    let s = Summary {
+        memory: MemorySummary {
+            samples: 4,
+            samples_with_baseline: 4,
+            avg_clients: 2.0,
+            avg_baseline_mb: 812.0,
+            avg_actual_mb: 41.3,
+            avg_saved_idle_mb: 364.7,
+            avg_saved_sharing_mb: 406.0,
+            avg_saved_total_mb: 770.7,
+            mb_hours_saved_total: 1234.5,
+            avg_lower_bound_mb: -12.1,
+            resident_share: 0.03,
+            max_unmeasured: 0,
+            ..MemorySummary::default()
+        },
+        ..Summary::default()
+    };
+    let out = render_stats(&s, "7d");
+    let want = "memory (estimate)
+  live sessions (avg)            2.0  (stateless clients counted by address and user agent)
+  baseline, direct servers     812.0 MB  sessions x every configured local server, always resident
+  actual, broker + backends     41.3 MB
+  saved by idle unload         364.7 MB
+  saved by sharing             406.0 MB
+  saved total                  770.7 MB  (1234.5 MB-hours)
+  lower bound (calling sessions only)  -12.1 MB
+  backends resident              3% of the time; 0 servers not yet measured
+";
+    assert!(out.contains(want), "{out}");
+}
+
+#[test]
+fn stats_memory_block_without_baseline_samples() {
+    use mcpdoze_core::stats::{MemorySummary, Summary};
+    let s = Summary {
+        memory: MemorySummary {
+            samples: 2,
+            avg_actual_mb: 50.0,
+            avg_saved_mb: 70.0,
+            ..MemorySummary::default()
+        },
+        ..Summary::default()
+    };
+    let out = render_stats(&s, "7d");
+    assert!(out.contains("no baseline samples in this period"), "{out}");
+    assert!(
+        out.contains("lower bound (calling sessions only)  70.0 MB"),
+        "{out}"
+    );
+    assert!(!out.contains("saved total"), "{out}");
 }
 
 #[test]
