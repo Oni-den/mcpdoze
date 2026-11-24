@@ -117,6 +117,10 @@ admin), systemd user unit (Linux), LaunchAgent (macOS). A stdio-to-HTTP shim
 | M8 | Autostart, migration skill, case study, soak, release binaries | Case-study numbers published; v0.1.0 tagged |
 | M9 | Failure diagnostics: `diag` module, sanitised failure log, `mcpdoze debug`, `doctor` summary, replay through testkit; exit status in `status`; framing fixes (oversize frame, string ids); optional `call_timeout` | Every failure kind has a testkit test; canary secrets never reach the failure log or an export; with `mode = "off"` no file is created |
 | M10 | Token optimisation, per-server opt-in: per-tool size report, tool allow/deny, description trimming, `default_args`, JSON minify, truncation with `mcpdoze__result_get`, field filter, read-only result cache, TOON text encoding, batch meta-tool | `stats --tools` shows bytes saved per tool; transformed results stay protocol-valid (no `outputSchema` mismatch); nothing changes for servers without an `optimize` table |
+| M11 | Honest memory statistics: count live sessions (stateless clients included), report an "always resident per session" baseline, split the saving into idle unload and sharing, keep the old estimate as a lower bound | `stats` shows a positive saving for a one-session run where servers idle-unload; testkit case with stateless clients; schema stays `v: 1` compatible (new fields only) |
+| M12 | Token optimisation round 2: `strip_output_schema`, automatic mode (`[optimize] auto`), per-tool `encode`, stats-driven suggestions (`mcpdoze optimize suggest`), preview of list size before and after | A server with a large `outputSchema` lists at least 40% smaller with one switch; `auto` never hides a tool or changes an `isError` result; `suggest` output applies cleanly |
+| M13 | Fewer failed calls: deterministic start failures stop retrying and say why, auth failures skip backoff, actionable backoff errors, `init_timeout` per server, one transparent start retry, stale-catalog fallback for `tools/list`, safe retry of read-only calls after a crash in flight | Each failure kind seen in field stats has a testkit test; error text names the cause and the retry time; no call to a read-only tool fails because a backend was mid-restart |
+| M14 | Lifecycle tuning: heavy-server idle TTL guidance and `doctor` hint, optional prewarm for slow cold starts, memory-based unload when a server exceeds a budget | `doctor` flags servers whose resident time is mostly idle tail; prewarm removes the cold-start p95 outlier in a replay |
 
 Sequence: M0, M1, then M2 and M3 are sequential (core router and lifecycle).
 After M2 interfaces freeze, M4, M5, M6, the skill and docs run in parallel.
@@ -141,6 +145,10 @@ paragraph above is historical.
 | M8 | done | Autostart, migration skill (surgical rollback), hook and case study done; release workflow builds the binaries; Linux/macOS covered by CI; version 0.1.0. Open: the nightly soak run. The v0.2 items (the stateless 2026-07-28 protocol, decisions/0002; resource subscriptions, SUBSCRIPTIONS.md) are implemented on main. |
 | M9 | done, except raw capture | Failure diagnostics (`diag`, `mcpdoze debug`, export and replay), the stdio call timeout and the oversize-frame, string-id and exit-status fixes. Raw frame capture is deferred and refused. See [DEBUG.md](DEBUG.md). |
 | M10 | done, except deferred tools | Built: per-tool stats, tool allow/deny, description trimming, `default_args`, `minify_json`, truncation with `mcpdoze__result_get`, field filters, session cache, TOON, the batch meta-tool. Not built: deferred tool mode (3c), see [decisions/0003](decisions/0003-deferred-tools.md). See [OPTIMIZE.md](OPTIMIZE.md). |
+| M11 | planned | Field data showed `saved` negative on every run. See "v0.4" below. |
+| M12 | planned | Field data: `outputSchema` was over half of the largest catalog; no option strips it. See "v0.4". |
+| M13 | planned | Field error causes: deterministic start failures retried, auth failures in backoff, bare backoff errors, slow cold starts. See "v0.4". |
+| M14 | planned | Idle tail dominates resident time for heavy servers. See "v0.4". |
 
 
 ## Hardest problems
@@ -192,6 +200,89 @@ changed is listed without its `outputSchema`. See [OPTIMIZE.md](OPTIMIZE.md).
 
 Sequence: M9 first (it also fixes hangs on oversize frames and string ids),
 then M10 in phases A0 (measure) to A4 (batch); deferred tools (A8) wait on ADR 0003.
+
+## v0.4: field findings (M11 to M14)
+
+Source: the statistics logs of v0.3.0 on two Windows machines (one ARM64, one
+x64): about 10,400 events over 30 days on one, 1,600 events over 16 hours on
+the other, with three to six servers each. Every item below is a fix the
+broker needs; none depends on user configuration.
+
+**M11: the memory statistic is wrong.**
+- `est_direct_mb` multiplies one instance's private memory by the sessions
+  that called the server in the last sample window (`stats.rs`). Stateless
+  2026-07-28 clients share one synthetic session (`STATELESS_SESSION`), so the
+  estimate is at most one copy per server and the broker's own overhead makes
+  `saved_mb` negative on every run (reported "saved" was negative on both
+  machines, while the raw samples show the servers resident for about 3% of
+  the time).
+- Sessions that hold a direct server idle for their whole life are not
+  counted at all, but that is the cost MCPDoze removes.
+- Fix: (1) count live sessions, using a client identity for stateless
+  clients (connection or client info, never content) with a documented
+  fallback; (2) add a baseline "N sessions keep every configured server
+  resident for the broker's uptime" using the measured per-server private
+  memory; (3) report two savings: idle unload (baseline minus actual with one
+  session) and sharing (extra sessions); (4) keep the old window estimate as
+  `lower_bound_mb`; (5) say "estimate" and show the assumptions in `stats`.
+
+**M12: tool lists are the largest token cost.**
+- Catalogs ranged from 10 KB to 300 KB (about 2.5k to 76k estimated tokens).
+  In the largest, `outputSchema` was 53% of the bytes and no setting removes
+  it (only the filtered-result path drops it). Add `strip_output_schema`
+  (view time; results keep `structuredContent`; clients that require a schema
+  for validation are the caveat, documented).
+- Add `[optimize] auto = "safe"`: for servers with no `optimize` table,
+  apply description trimming, `minify_json`, a default `max_result_bytes`
+  and, when a catalog exceeds a size threshold, `strip_output_schema`. Never
+  hides tools, never touches `isError`, never uses `encode` or the cache.
+  Per-server tables always override it. `auto = "off"` is the default until a
+  release has proven it.
+- Per-tool `encode` and `keep`/`drop` are already per tool; make `encode`
+  per-tool too (large uniform lists gain, verbatim-fed tools must not).
+- `mcpdoze optimize suggest`: read the stats log and the catalogs, print a
+  config snippet (trim, truncate, per-tool encode) for the heaviest tools and
+  lists, with the projected saving; `--apply` writes it with a backup.
+- `mcpdoze optimize preview`: list sizes before and after the current
+  configuration, per server.
+- Observed result sizes: single list calls up to about 290 KB; one read tool
+  was 95% of one server's traffic at 2.5 to 3 KB per call (many small calls:
+  a `batch` or a `default_args` fields filter helps more than truncation).
+
+**M13: failed calls.** Field causes and the fix for each:
+- Deterministic start failures (module not found, command missing) were
+  restarted 3 to 5 times and then every call was `backoff_rejected`. Detect a
+  repeat of the same exit within a few seconds and the same stderr signature,
+  classify it `config_error`, stop growing the backoff, and put the one
+  telling stderr line in the error returned to the agent.
+- An authentication failure for a backend (`http_auth`) put the server into
+  backoff, so the retry after the user fixed the credential was refused.
+  Authentication failures should not enter exponential backoff, and the
+  next call should retry at once.
+- `backoff_rejected` carries no cause. The JSON-RPC error text must name the
+  last failure kind, a scrubbed one-line cause and the seconds until the next
+  attempt; `status` shows the same.
+- Slow cold starts (an initialise answered after the start timeout, a first
+  `tools/list` at 30 s) failed the call. Add `init_timeout` per server, one
+  transparent restart of a backend that fails its first start, and serve
+  `tools/list` from the disk catalog when the live list times out.
+- A crash while a read-only call was in flight failed the call. Retry
+  `readOnlyHint` tools once on a fresh instance; never retry other tools.
+- Tool results with `isError` and no JSON-RPC code (for example "not logged
+  in") are counted as errors with no cause. Record a coarse `error_class`
+  (auth, not found, rate limit, timeout, other) from the first line of the
+  error text without storing the text.
+
+**M14: resident time is mostly idle tail.** A heavy Node server was resident
+for about 17 minutes per spawn while the 10 minute default TTL made most of
+that idle time. Add guidance and a `doctor` hint (resident minutes against
+call minutes per server), a `prewarm` option for slow-starting servers used
+at a known time, and an optional memory budget that unloads the largest idle
+server first.
+
+Sequence: M11 and M13 first (they correct what the numbers say and remove
+failures), then M12, then M14. Each ships with testkit coverage; the stats
+schema stays `v: 1` with additive fields.
 
 ## Migration skill (`skills/mcpdoze-migrate`)
 
