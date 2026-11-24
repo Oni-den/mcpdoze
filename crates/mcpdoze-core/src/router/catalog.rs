@@ -144,6 +144,13 @@ pub trait Catalog: Send + Sync + 'static {
         }
     }
 
+    /// The entry stored for `server` at `ckey` exactly, whatever its
+    /// fingerprint (the router compares it). For stale-fallback listing
+    /// only; never a basis for decisions that widen behaviour.
+    fn entry_any(&self, server: &str, ckey: Option<&str>) -> Option<Arc<CatalogEntry>> {
+        self.entry_at(server, ckey)
+    }
+
     /// Stores the entry for `server` at `cwd` (`None`: shared).
     fn put_at(&self, server: &str, cwd: Option<&str>, entry: CatalogEntry) {
         if cwd.is_none() {

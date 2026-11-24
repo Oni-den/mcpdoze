@@ -31,6 +31,18 @@ pub(super) enum ListError {
     Rpc(Value),
 }
 
+/// Environment variable that shortens [`LIST_TIMEOUT`] (milliseconds). Test
+/// hook only; unset in production.
+pub const LIST_TIMEOUT_ENV: &str = "MCPDOZE_TEST_LIST_TIMEOUT_MS";
+
+/// The list timeout: [`LIST_TIMEOUT`] unless the test hook is set.
+fn list_timeout() -> std::time::Duration {
+    std::env::var(LIST_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(LIST_TIMEOUT, std::time::Duration::from_millis)
+}
+
 /// One list request with a timeout (cancelled at the backend on timeout).
 pub(super) async fn call_bounded(
     conn: &Conn,
@@ -38,7 +50,7 @@ pub(super) async fn call_bounded(
     params: Value,
 ) -> Result<Value, CallError> {
     let (id, rx) = conn.begin(method, params, CallMeta::default()).await?;
-    match tokio::time::timeout(LIST_TIMEOUT, rx).await {
+    match tokio::time::timeout(list_timeout(), rx).await {
         Ok(r) => r.unwrap_or(Err(CallError::Closed)),
         Err(_) => {
             conn.cancel(id, "timed out");
@@ -343,6 +355,18 @@ impl Router {
         self.valid_entry(server, None).map(|e| (e, false))
     }
 
+    /// A stored entry of `server` for `ckey` (else the shared one) whose
+    /// fingerprint does not match: served by lists only, never used for
+    /// decisions that widen behaviour (`entry_for` ignores it).
+    pub(super) fn stale_entry(
+        &self,
+        server: &Server,
+        ckey: Option<&str>,
+    ) -> Option<Arc<CatalogEntry>> {
+        ckey.and_then(|k| self.catalog.entry_any(&server.name, Some(k)))
+            .or_else(|| self.catalog.entry_any(&server.name, None))
+    }
+
     /// The cwd key of `session` known right now (no `roots/list` round
     /// trip): its roots directory, else its declared directory.
     pub(super) fn session_key_now(&self, session: &Session) -> Option<String> {
@@ -388,7 +412,14 @@ impl Router {
         let old = match (&stored, ckey) {
             (None, Some(_)) => self.valid_entry(server, None),
             _ => stored.clone(),
-        };
+        }
+        // A stale entry (other launch spec) is what sessions saw when it
+        // was served as a fallback.
+        .or_else(|| {
+            self.catalog
+                .entry_any(&server.name, ckey)
+                .or_else(|| self.catalog.entry_any(&server.name, None))
+        });
         let changes = match &old {
             Some(o) => o.diff(&new),
             None => CatalogEntry::default().diff(&new),
@@ -471,7 +502,9 @@ impl Router {
     pub(super) fn note_conn(&self, server: &Arc<Server>, inst_key: &str, conn: &Arc<Conn>) {
         let generation = conn.generation();
         let ckey = server.catalog_key_of(inst_key);
-        if self.entry_for(server, ckey.as_deref()).is_none() {
+        if self.entry_for(server, ckey.as_deref()).is_none()
+            && self.stale_entry(server, ckey.as_deref()).is_none()
+        {
             return;
         }
         let prev = lock(&server.listed).insert(inst_key.to_owned(), generation);
@@ -547,13 +580,40 @@ impl Router {
                     }
                     e
                 }
-                None => match self.list_uncatalogued(&server).await {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::warn!(server = %server.name, error = %e, "list failed");
-                        continue;
+                None => {
+                    if let Some(e) = self.stale_entry(&server, ckey.as_deref()) {
+                        // Serve the old entry at once, refresh behind it.
+                        let target = server.running_for(ckey.as_deref());
+                        if target.is_some() || server.options.probe {
+                            self.spawn_dedup_refresh(
+                                &server,
+                                target,
+                                server.options.probe,
+                                "catalog stale",
+                            );
+                        }
+                        e
+                    } else {
+                        match self.list_uncatalogued(&server).await {
+                            Ok(e) => e,
+                            Err(e) => {
+                                tracing::warn!(server = %server.name, error = %e, "list failed");
+                                // The connection (if any) is still up: list
+                                // again behind the request; `apply_entry`
+                                // then emits `list_changed`.
+                                if let Some(target) = server.running_for(ckey.as_deref()) {
+                                    self.spawn_dedup_refresh(
+                                        &server,
+                                        Some(target),
+                                        false,
+                                        "list failed",
+                                    );
+                                }
+                                continue;
+                            }
+                        }
                     }
-                },
+                }
             };
             out.push((server, entry));
         }
