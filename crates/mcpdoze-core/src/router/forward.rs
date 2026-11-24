@@ -17,8 +17,7 @@ use super::{naming, uri, Router, Server, Session};
 use crate::backend::jsonrpc::{self, Kind};
 use crate::backend::stdio::id_type_of;
 use crate::backend::stdio::lock;
-use crate::backend::Instance;
-use crate::backend::{CallError, CallMeta, Conn, StateKind};
+use crate::backend::{CallError, CallGuard, CallMeta, Conn, FailClass, Instance, StateKind};
 use crate::config::CacheHit;
 use crate::diag::{DiagTap, Era as DEra, ExitView, RequestView};
 /// Page size of `mcpdoze__result_get` for a cached result.
@@ -358,8 +357,11 @@ impl Router {
                 });
             }
         }
-        let (mut resp, rec) = self
-            .forward_routed_open(session, &server, id, "tools/call", params)
+        // Read-only only from a valid (fingerprint-matching) catalog entry:
+        // a stale or missing entry never enables the crash retry.
+        let read_only = self.tool_hints(&server, ckey.as_deref(), &tool).0;
+        let (mut resp, rec, retried) = self
+            .forward_routed_open(session, &server, id, "tools/call", params, read_only)
             .await;
         // Result transforms (never on errors; see `optimize::result`).
         let mut raw_bytes = None;
@@ -408,6 +410,7 @@ impl Router {
             let extras = CallExtras {
                 raw_bytes,
                 opt: tags,
+                retried,
                 ..CallExtras::default()
             };
             rec.finish(self, session, &server, &resp, extras);
@@ -573,8 +576,9 @@ impl Router {
         method: &str,
         params: Value,
     ) -> Value {
-        let (resp, rec) = self
-            .forward_routed_open(session, server, id, method, params)
+        // Never retried: only `tools/call` of a read-only tool is.
+        let (resp, rec, _) = self
+            .forward_routed_open(session, server, id, method, params, false)
             .await;
         if let Some(rec) = rec {
             rec.finish(self, session, server, &resp, CallExtras::default());
@@ -583,7 +587,9 @@ impl Router {
     }
 
     /// Like [`forward_routed`](Self::forward_routed), but hands back the
-    /// unfinished call record so the caller can add what its transforms did.
+    /// unfinished call record so the caller can add what its transforms did,
+    /// and whether the call was retried after a crash (only possible with
+    /// `read_only`, see [`forward_traced`](Self::forward_traced)).
     pub(super) async fn forward_routed_open(
         &self,
         session: &Arc<Session>,
@@ -591,7 +597,8 @@ impl Router {
         id: Value,
         method: &str,
         mut params: Value,
-    ) -> (Value, Option<CallRecord>) {
+        read_only: bool,
+    ) -> (Value, Option<CallRecord>, bool) {
         let mut route = None;
         let orig_token = params
             .pointer("/_meta/progressToken")
@@ -609,8 +616,9 @@ impl Router {
             });
         }
         let out = self
-            .forward_open(session, server, id, method, params, orig_token)
+            .forward_open(session, server, id, method, params, orig_token, read_only)
             .await;
+        // The route outlives every attempt: a retry reuses the token.
         drop(route);
         out
     }
@@ -618,7 +626,9 @@ impl Router {
     /// Forwards one request to `server`, starting it if needed, and maps the
     /// response back to the agent's id. Returns the raw response and, when a
     /// statistics log is set, the call record to finish once the final
-    /// response is known (`bytes_out` is the raw size).
+    /// response is known (`bytes_out` is the raw size), and whether the
+    /// call was retried.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn forward_open(
         &self,
         session: &Arc<Session>,
@@ -627,7 +637,8 @@ impl Router {
         method: &str,
         params: Value,
         progress_token: Option<Value>,
-    ) -> (Value, Option<CallRecord>) {
+        read_only: bool,
+    ) -> (Value, Option<CallRecord>, bool) {
         let mut trace = CallTrace {
             req: self.next_request_id(),
             ..CallTrace::default()
@@ -635,7 +646,7 @@ impl Router {
         let logged = self
             .stats()
             .and_then(|st| CallStart::new(method, &params).map(|c| (st, c)));
-        let resp = self
+        let (resp, retried) = self
             .forward_traced(
                 session,
                 server,
@@ -643,13 +654,42 @@ impl Router {
                 method,
                 params,
                 progress_token,
+                read_only,
                 &mut trace,
             )
             .await;
         let rec = logged.map(|(st, start)| CallRecord { st, start, trace });
-        (resp, rec)
+        (resp, rec, retried)
     }
 
+    /// For a call (backend id `back_id` on `conn`) lost with
+    /// [`CallError::Closed`]: writes its `crash_in_flight` record.
+    async fn note_crash(
+        &self,
+        cd: Option<&CallDiag>,
+        session: &Session,
+        server: &Server,
+        conn: &Conn,
+        back_id: Option<u64>,
+    ) {
+        let (Some(cd), Some(bid)) = (cd, back_id) else {
+            return;
+        };
+        if let Some(c) = conn.crash_for(bid).await {
+            let schema = cd
+                .tool
+                .as_deref()
+                .and_then(|t| self.input_schema(session, server, t));
+            cd.crashed(&c.incident, c.exit, c.suspect, schema.as_ref());
+        }
+    }
+
+    /// Forwards one request (see [`forward_open`](Self::forward_open)).
+    /// With `read_only` (a `tools/call` whose valid catalog entry has
+    /// `readOnlyHint == true`) and the server's `retry_read_only`, a call
+    /// lost in a backend crash after it was sent is sent once more to a
+    /// fresh process (plan 5.5). Returns the response and whether the call
+    /// was retried.
     #[allow(clippy::too_many_arguments)]
     async fn forward_traced(
         &self,
@@ -659,11 +699,12 @@ impl Router {
         method: &str,
         params: Value,
         progress_token: Option<Value>,
+        read_only: bool,
         trace: &mut CallTrace,
-    ) -> Value {
+    ) -> (Value, bool) {
         let inst = match self.instance_for(session, server).await {
             Ok(i) => i,
-            Err((code, msg)) => return jsonrpc::error(id, code, msg),
+            Err((code, msg)) => return (jsonrpc::error(id, code, msg), false),
         };
         trace.cold_start = inst.state() != StateKind::Running;
         trace.scope_key = Some(inst.spec().client.scope_key.clone());
@@ -672,7 +713,10 @@ impl Router {
         trace.acquire = acquiring.elapsed();
         let guard = match acquired {
             Ok(g) => g,
-            Err(e) => return jsonrpc::error(id, jsonrpc::BACKEND_UNAVAILABLE, e.to_string()),
+            Err(e) => {
+                let resp = jsonrpc::error(id, jsonrpc::BACKEND_UNAVAILABLE, e.to_string());
+                return (resp, false);
+            }
         };
         let inst_key = inst.spec().client.scope_key.clone();
         drop(inst);
@@ -717,62 +761,145 @@ impl Router {
         {
             tap.remember_call_args(v);
         }
-        let sending = std::time::Instant::now();
-        let (back_id, mut rx) = match guard.conn().begin(method, params, meta).await {
-            Ok(x) => x,
-            Err(e) => {
-                if let Some(cd) = &mut cd {
-                    cd.disconnect = false;
-                }
-                return jsonrpc::error(id, jsonrpc::BACKEND_UNAVAILABLE, e.to_string());
-            }
-        };
-        // Declared after `guard`, so it runs first on drop: the backend hears
-        // about the cancellation before the call stops counting as in flight.
-        let mut cancel = CancelOnDrop {
-            conn: guard.conn().clone(),
-            id: back_id,
-            armed: true,
-        };
-        // The in-flight sweep for `slow_call` (trace level): one timer per
-        // traced call, firing once while the call is still running.
-        let slow = tokio::time::sleep(tap.slow_call_threshold());
-        tokio::pin!(slow);
-        let mut slow_armed = cd.is_some() && tap.level() == crate::diag::Level::Trace;
-        let mut cancel_live = true;
+        // Cloned before the first send only when a retry is possible.
+        let may_retry =
+            read_only && method == "tools/call" && guard.instance().spec().retry_read_only;
+        let again = may_retry.then(|| (params.clone(), meta.clone()));
         let call_timeout = guard.instance().spec().call_timeout;
-        let stall = tokio::time::sleep(call_timeout.unwrap_or(std::time::Duration::from_secs(1)));
-        tokio::pin!(stall);
-        let stall_armed = call_timeout.is_some();
-        let mut stalled = false;
-        let outcome = loop {
-            tokio::select! {
-                r = &mut rx => break r.unwrap_or(Err(CallError::Closed)),
-                c = &mut cancel_rx, if cancel_live => {
-                    cancel_live = false;
-                    if c.is_ok() {
-                        break Err(CallError::Cancelled);
-                    }
-                }
-                () = &mut stall, if stall_armed => {
-                    stalled = true;
-                    break Err(CallError::Unavailable("call timed out".into()));
-                }
-                () = &mut slow, if slow_armed => {
-                    slow_armed = false;
-                    if let Some(cd) = &cd {
-                        cd.slow();
-                    }
-                }
-            }
-        };
-        trace.backend = sending.elapsed();
+        let mut cancel_live = true;
+        let mut sent = attempt(
+            &guard,
+            method,
+            params,
+            meta,
+            &mut cancel_rx,
+            &mut cancel_live,
+            cd.as_ref(),
+            &tap,
+        )
+        .await;
+        trace.backend = sent.elapsed;
         if let Some(cd) = &mut cd {
             cd.disconnect = false;
         }
-        match outcome {
+        let mut guard = guard;
+        let mut retried = false;
+        if matches!(sent.outcome, Err(CallError::Closed)) {
+            // The failure log keeps this crash, retried or not.
+            self.note_crash(cd.as_ref(), session, server, guard.conn(), sent.back_id)
+                .await;
+            let sent_before = sent.back_id.is_some() && !sent.stalled;
+            if let (Some((params, meta)), true) = (again, sent_before) {
+                // The agent may have cancelled while the crash was noted.
+                if cancel_live {
+                    match cancel_rx.try_recv() {
+                        Ok(()) => {
+                            if let Some(cd) = &cd {
+                                cd.cancelled();
+                            }
+                            let resp =
+                                jsonrpc::error(id, jsonrpc::REQUEST_CANCELLED, "request cancelled");
+                            return (resp, false);
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => cancel_live = false,
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                }
+                let inst = guard.instance().clone();
+                let old = guard.conn().clone();
+                // The dead connection's claim ends here; the session's
+                // in-flight entry and cancel channel stay registered.
+                drop(guard);
+                if let Some(cd) = &mut cd {
+                    cd.disconnect = true;
+                }
+                let reacquiring = std::time::Instant::now();
+                let reacquire = async {
+                    if crash_settled(&inst, &old).await {
+                        Some(inst.acquire().await)
+                    } else {
+                        None
+                    }
+                };
+                tokio::pin!(reacquire);
+                let got = loop {
+                    tokio::select! {
+                        r = &mut reacquire => break Some(r),
+                        c = &mut cancel_rx, if cancel_live => {
+                            cancel_live = false;
+                            if c.is_ok() {
+                                break None;
+                            }
+                        }
+                    }
+                };
+                trace.acquire += reacquiring.elapsed();
+                match got {
+                    // Cancelled while the fresh process was being obtained.
+                    None => {
+                        if let Some(cd) = &mut cd {
+                            cd.disconnect = false;
+                            cd.cancelled();
+                        }
+                        let resp =
+                            jsonrpc::error(id, jsonrpc::REQUEST_CANCELLED, "request cancelled");
+                        return (resp, true);
+                    }
+                    // Not a crash with an immediate restart (a deliberate
+                    // stop, or a backoff): the first failure stands.
+                    Some(None) => {
+                        if let Some(cd) = &mut cd {
+                            cd.disconnect = false;
+                        }
+                        let resp = jsonrpc::error(
+                            id,
+                            jsonrpc::BACKEND_UNAVAILABLE,
+                            CallError::Closed.to_string(),
+                        );
+                        return (resp, false);
+                    }
+                    Some(Some(Err(e))) => {
+                        if let Some(cd) = &mut cd {
+                            cd.disconnect = false;
+                        }
+                        let resp = jsonrpc::error(id, jsonrpc::BACKEND_UNAVAILABLE, e.to_string());
+                        return (resp, true);
+                    }
+                    Some(Some(Ok(g))) => {
+                        retried = true;
+                        self.note_conn(server, &inst_key, g.conn());
+                        guard = g;
+                        sent = attempt(
+                            &guard,
+                            method,
+                            params,
+                            meta,
+                            &mut cancel_rx,
+                            &mut cancel_live,
+                            cd.as_ref(),
+                            &tap,
+                        )
+                        .await;
+                        trace.backend += sent.elapsed;
+                        if let Some(cd) = &mut cd {
+                            cd.disconnect = false;
+                        }
+                        if matches!(sent.outcome, Err(CallError::Closed)) {
+                            self.note_crash(
+                                cd.as_ref(),
+                                session,
+                                server,
+                                guard.conn(),
+                                sent.back_id,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+        let resp = match sent.outcome {
             Ok(resp) => {
-                cancel.armed = false;
                 if let Some(cd) = &cd {
                     let failed = resp.get("error").is_some()
                         || (resp["result"]["isError"] == Value::Bool(true) && tap.tool_errors());
@@ -792,8 +919,7 @@ impl Router {
                 }
                 jsonrpc::error(id, jsonrpc::REQUEST_CANCELLED, "request cancelled")
             }
-            Err(_) if stalled => {
-                // `cancel` stays armed: the backend is told to give up.
+            Err(_) if sent.stalled => {
                 if let Some(cd) = &cd {
                     cd.stalled();
                 }
@@ -804,19 +930,134 @@ impl Router {
                     format!("backend did not answer within {secs} s (call_timeout)"),
                 )
             }
-            Err(e) => {
-                cancel.armed = false;
-                if let (Some(cd), CallError::Closed) = (&cd, &e) {
-                    if let Some(c) = guard.conn().crash_for(back_id).await {
-                        let schema = cd
-                            .tool
-                            .as_deref()
-                            .and_then(|t| self.input_schema(session, server, t));
-                        cd.crashed(&c.incident, c.exit, c.suspect, schema.as_ref());
-                    }
-                }
-                jsonrpc::error(id, jsonrpc::BACKEND_UNAVAILABLE, e.to_string())
+            Err(CallError::Closed) if retried => {
+                jsonrpc::error(id, jsonrpc::BACKEND_UNAVAILABLE, RETRIED_CLOSED)
+            }
+            Err(e) => jsonrpc::error(id, jsonrpc::BACKEND_UNAVAILABLE, e.to_string()),
+        };
+        drop(guard);
+        (resp, retried)
+    }
+}
+
+/// Error text when a retried call is lost in a second crash (plan 5.3).
+const RETRIED_CLOSED: &str = "backend connection closed (retried once after a backend crash)";
+/// How long a retry waits for the lifecycle to notice the crash.
+const SETTLE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+/// Poll interval of that wait.
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// One send of a request to the backend and the wait for its outcome.
+struct Sent {
+    outcome: Result<Value, CallError>,
+    /// `call_timeout` expired (the backend was told to give up).
+    stalled: bool,
+    /// The backend id, `None` when the request was never sent.
+    back_id: Option<u64>,
+    /// Time from sending to the outcome.
+    elapsed: std::time::Duration,
+}
+
+/// Sends `params` on `guard`'s connection and waits for the answer, an
+/// agent cancel, `call_timeout` (per attempt) or the connection closing.
+/// The [`CancelOnDrop`] of the attempt lives inside this future, so it is
+/// dropped (and tells the backend) before the caller's guard.
+#[allow(clippy::too_many_arguments)]
+async fn attempt(
+    guard: &CallGuard,
+    method: &str,
+    params: Value,
+    meta: CallMeta,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    cancel_live: &mut bool,
+    cd: Option<&CallDiag>,
+    tap: &DiagTap,
+) -> Sent {
+    let sending = std::time::Instant::now();
+    let (back_id, mut rx) = match guard.conn().begin(method, params, meta).await {
+        Ok(x) => x,
+        Err(e) => {
+            return Sent {
+                outcome: Err(e),
+                stalled: false,
+                back_id: None,
+                elapsed: sending.elapsed(),
             }
         }
+    };
+    let mut cancel = CancelOnDrop {
+        conn: guard.conn().clone(),
+        id: back_id,
+        armed: true,
+    };
+    // The in-flight sweep for `slow_call` (trace level): one timer per
+    // traced attempt, firing once while the call is still running.
+    let slow = tokio::time::sleep(tap.slow_call_threshold());
+    tokio::pin!(slow);
+    let mut slow_armed = cd.is_some() && tap.level() == crate::diag::Level::Trace;
+    let call_timeout = guard.instance().spec().call_timeout;
+    let stall = tokio::time::sleep(call_timeout.unwrap_or(std::time::Duration::from_secs(1)));
+    tokio::pin!(stall);
+    let stall_armed = call_timeout.is_some();
+    let mut stalled = false;
+    let outcome = loop {
+        tokio::select! {
+            r = &mut rx => break r.unwrap_or(Err(CallError::Closed)),
+            c = &mut *cancel_rx, if *cancel_live => {
+                *cancel_live = false;
+                if c.is_ok() {
+                    break Err(CallError::Cancelled);
+                }
+            }
+            () = &mut stall, if stall_armed => {
+                stalled = true;
+                break Err(CallError::Unavailable("call timed out".into()));
+            }
+            () = &mut slow, if slow_armed => {
+                slow_armed = false;
+                if let Some(cd) = cd {
+                    cd.slow();
+                }
+            }
+        }
+    };
+    // Cancelled and stalled calls keep `cancel` armed: the backend is told
+    // to give up when it drops below.
+    if outcome.is_ok() || !(stalled || matches!(outcome, Err(CallError::Cancelled))) {
+        cancel.armed = false;
+    }
+    Sent {
+        outcome,
+        stalled,
+        back_id: Some(back_id),
+        elapsed: sending.elapsed(),
+    }
+}
+
+/// Waits until the lifecycle has handled the loss of `old` and says whether
+/// a retry may run now: the instance crashed and may restart at once
+/// (`Failed` with class `Crash` and no wait), or another call already
+/// started a fresh process. A deliberate stop, a backoff, or no change
+/// within [`SETTLE_MAX`] means no retry.
+async fn crash_settled(inst: &Instance, old: &Arc<Conn>) -> bool {
+    let deadline = std::time::Instant::now() + SETTLE_MAX;
+    loop {
+        match inst.running_conn() {
+            Some(c) if Arc::ptr_eq(&c, old) => {}
+            Some(_) => return true,
+            None => {
+                return match inst.state() {
+                    StateKind::Starting => true,
+                    StateKind::Failed => inst.failure().is_some_and(|f| {
+                        f.class == FailClass::Crash && f.retry_in.is_some_and(|d| d.is_zero())
+                    }),
+                    _ => false,
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(SETTLE_POLL).await;
     }
 }
