@@ -75,33 +75,27 @@ caveats and run the script with your own servers.
 
 ### In daily use
 
-The statistics log (`mcpdoze stats`) from v0.3.0 running as a background
-service on two Windows machines (ARM64 and x64) for a combined 30 days, with
-three to six servers each and one agent session at a time:
+The statistics log (`mcpdoze stats`) from a broker running as a background
+service on one Windows ARM64 machine, 16 November to 29 December 2026: 747
+running hours, about a dozen servers configured, at most two agent sessions at
+once, 10,356 tool calls.
 
 | Measure | Result |
 |---|---|
-| Broker memory, averaged over the period | about 10 MB on one machine, about 40 MB on the other (a busier 16 hour sample with three servers) |
-| Time a heavy Node server was actually resident | about 3% of the period |
-| Memory against one session keeping the same servers resident the whole time | about 96% lower (an upper bound: it assumes that one session lasts the whole period, and counts only servers above 5 MB) |
-| Idle broker with every server unloaded | 5 to 6 MB |
-| Median latency of local servers | 170 to 350 ms; cold starts were 0.5 to 12% of calls |
-| Tool list of the largest server | about 300 KB (about 76k estimated tokens); a trim-only configuration cut it by 29% and a mid-size list by 7% |
+| Broker memory, averaged over the period | about 6 MB |
+| Idle broker with every server unloaded | 6.4 MB median, 7.1 MB at the 95th percentile |
+| Time with every server unloaded | 95% |
+| Time the heaviest server (a Node server, about 250 MB) was resident | 0.4% |
+| Memory against keeping the heavy servers resident the whole time | about 98% lower: 9 MB against 475 MB (an upper bound: it assumes one session lasts the whole period, and counts only servers above 5 MB) |
+| Calls that had to start a server first | 1.9% |
+| Median call latency of the three busiest servers | 190 to 610 ms |
+| Tool list of the largest server | about 260 KB (about 66k estimated tokens) |
 
-Two honest caveats. The built-in "memory saved" figure in `mcpdoze stats`
-currently understates the saving and can even read negative: it only counts
-sessions that called a server in the last minute, and agents using the
-stateless protocol count as one. It is a known issue with a fix planned
-([M11](docs/DEVELOPMENT_PLAN.md)). And with a single agent session the
-saving comes from idle unloading; the sharing saving from the case study
-above appears only when sessions overlap.
-
-The same logs show where the broker can do better, and the plan covers each
-point: over half of the largest tool list is `outputSchema`, which no setting
-strips yet, so token savings need more than trimming; start failures that
-cannot succeed (a missing package) were retried and then rejected without
-saying why; and slow first starts caused the few timeouts. See
-[M12 to M14](docs/DEVELOPMENT_PLAN.md).
+With a single agent session the saving comes from idle unloading; the sharing
+saving from the case study above appears only when sessions overlap. `mcpdoze
+stats` reports the two separately, with a lower bound that counts only sessions
+that made a call. Large tool lists can be reduced further with the optimisation
+settings, such as `strip_output_schema`.
 
 ## Quick start
 
