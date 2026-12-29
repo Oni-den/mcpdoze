@@ -13,7 +13,6 @@ A server that cannot start; `mcpdoze status`, `logs`, `debug`.
 ```text
 verify cli <run> debug on
 verify cli <run> add broken -- '{mock}' --fail-always --state-dir '{state}'
-# wait 4 seconds
 verify mcp <run> tools/call '{"name":"broken__echo","arguments":{}}'
 verify cli <run> status
 verify cli <run> logs broken

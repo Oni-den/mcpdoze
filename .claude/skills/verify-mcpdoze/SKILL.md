@@ -61,6 +61,8 @@ verify probe <run>
 - Mock behaviour knobs (crash, slow start, failed start, large output) are in
   the doc comment of `crates/mcpdoze-testkit/src/bin/mock_mcp_stdio.rs`.
 - Single-quote JSON and `{...}` placeholders.
+- Call `verify.ps1` with `pwsh` directly. A PowerShell wrapper function that
+  forwards `@args` drops the `--` before the server command.
 
 Pick the journey from [`features/`](features/README.md).
 
