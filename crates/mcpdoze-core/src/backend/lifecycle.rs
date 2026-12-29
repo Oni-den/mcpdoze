@@ -342,6 +342,7 @@ impl std::fmt::Debug for Instance {
 enum Next {
     Wait(watch::Receiver<bool>),
     Start,
+    Settle,
 }
 
 impl Instance {
@@ -728,9 +729,12 @@ impl Instance {
         // (`http_auth` has none), so one caller never starts twice.
         let mut joined_start = false;
         loop {
-            let mut done = {
+            let done = {
                 let g = &mut *lock(&self.inner);
                 let next = match &g.state {
+                    // The connection has failed its calls but the monitor
+                    // has not recorded the crash yet: wait for it.
+                    State::Running { conn, .. } if conn.is_closed() => Next::Settle,
                     State::Running { .. } if prewarm => return Ok(None),
                     State::Running { conn, .. } => {
                         let conn = conn.clone();
@@ -772,14 +776,19 @@ impl Instance {
                             State::Starting { .. } => joined_start = true,
                             _ => {}
                         }
-                        rx
+                        Some(rx)
                     }
+                    Next::Settle => None,
                     // Same critical section as the decision: one start only.
                     Next::Start => {
                         joined_start = true;
-                        self.begin_start(g, prewarm)
+                        Some(self.begin_start(g, prewarm))
                     }
                 }
+            };
+            let Some(mut done) = done else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
             };
             if done.wait_for(|d| *d).await.is_err() {
                 self.abandon(&done);
@@ -1555,6 +1564,24 @@ mod tests {
         };
         c.mark_closed();
         settle(inst, StateKind::Failed).await;
+    }
+
+    /// A call that arrives after the connection closed, but before the monitor
+    /// recorded the crash, must not be handed the dead connection.
+    #[tokio::test]
+    async fn closed_connection_is_not_handed_out() {
+        let inst = scripted(|_| Step::Ok);
+        drop(inst.acquire().await.expect("first start"));
+        let dead = inst.running_conn().expect("running");
+        let Conn::Http(c) = &*dead else {
+            panic!("http conn")
+        };
+        // No await between these two: the monitor has not run yet.
+        c.mark_closed();
+        let guard = inst.acquire().await.expect("restarted");
+        let fresh = inst.running_conn().expect("running");
+        assert!(!Arc::ptr_eq(&dead, &fresh));
+        drop(guard);
     }
 
     async fn settle(inst: &Arc<Instance>, want: StateKind) {

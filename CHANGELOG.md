@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- HTTP backends follow redirects only within the configured origin.
+- A call that arrives right after a backend crashed restarts it instead of failing with `backend connection closed`.
+- Dependencies updated; CI actions pinned by commit, `cargo deny` runs in CI, release assets carry build provenance.
+
 ## 0.3.0
 
 ### Failure diagnostics (M9)
