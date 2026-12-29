@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! M11 end to end: stateless clients are counted by address and user agent,
-//! an idle-unloaded server shows a positive saving, and the log holds no
-//! client identity and no error text.
+//! idle-unloaded servers leave actual memory but stay in the baseline, and
+//! the log holds no client identity and no error text.
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -147,10 +147,10 @@ async fn same_user_agent_twice_is_one_client() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_session_with_idle_unloaded_servers_saves_memory() {
+async fn idle_unloaded_servers_leave_actual_memory_but_not_the_baseline() {
     with_timeout(LIMIT, async {
-        // Several servers so the saving outweighs the test process itself,
-        // which stands in for the broker here.
+        // The test process stands in for the broker here, so the total saving
+        // (which subtracts the broker) can be negative: compare backends only.
         let s = setup(
             6,
             || MockServerSpec::new().tools(&["echo"]),
@@ -171,9 +171,9 @@ async fn one_session_with_idle_unloaded_servers_saves_memory() {
         let dir = s.dir.path().to_path_buf();
         let st = s.st.clone();
         // Every server gets unloaded after the idle TTL; wait for a sample
-        // taken afterwards that shows the saving.
+        // taken afterwards.
         wait_until(
-            "a positive saving after the unload",
+            "a sample with every backend unloaded and a baseline",
             Duration::from_secs(40),
             || {
                 st.flush(Duration::from_secs(1));
@@ -182,7 +182,11 @@ async fn one_session_with_idle_unloaded_servers_saves_memory() {
                 let last = samples(&dir).into_iter().last();
                 unloads >= 6
                     && last.is_some_and(|x| {
-                        x["clients"] == 1 && x["saved_total_mb"].as_f64().unwrap_or(0.0) > 0.0
+                        let mb = |k: &str| x[k].as_f64().unwrap_or(f64::NAN);
+                        x["clients"] == 1
+                            && x["running_instances"] == 0
+                            && mb("baseline_mb") > 0.0
+                            && (mb("actual_mb") - mb("broker_private_mb")).abs() < 0.2
                     })
             },
         )
