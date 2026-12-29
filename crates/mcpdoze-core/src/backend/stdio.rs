@@ -722,6 +722,12 @@ impl StdioConn {
 
     /// Resolves once the backend's stdout has closed or its root process
     /// exited (exit or crash).
+    /// True from the moment pending calls start failing, which is before
+    /// [`closed`](Self::closed) resolves.
+    pub(crate) fn is_closed(&self) -> bool {
+        lock(&self.pending).closed
+    }
+
     pub(crate) fn closed(&self) -> watch::Receiver<bool> {
         self.closed.clone()
     }

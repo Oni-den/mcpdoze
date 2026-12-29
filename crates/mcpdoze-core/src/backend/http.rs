@@ -56,8 +56,29 @@ fn client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Some(Duration::from_secs(60)))
+            .redirect(same_origin_redirects())
             .build()
-            .unwrap_or_default()
+            // Never fall back to a default client: it follows any redirect.
+            .expect("cannot initialise the HTTP client (TLS backend)")
+    })
+}
+
+/// Follow redirects only within the configured origin. reqwest drops
+/// `Authorization` and cookies on a cross-host redirect, but not custom
+/// credential headers such as `X-API-Key`.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if !same {
+            attempt.error("redirect to another origin refused")
+        } else if attempt.previous().len() > 5 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
     })
 }
 
@@ -370,6 +391,12 @@ impl HttpConn {
     /// Calls awaiting an upstream response.
     pub fn pending_len(&self) -> usize {
         lock(&self.pending).calls.len()
+    }
+
+    /// True from the moment pending calls start failing, which is before
+    /// [`closed`](Self::closed) resolves.
+    pub(crate) fn is_closed(&self) -> bool {
+        lock(&self.pending).closed
     }
 
     pub(crate) fn closed(&self) -> watch::Receiver<bool> {
@@ -1007,5 +1034,45 @@ mod tests {
         assert!(p.feed(b"event: message\r\ndata: {\"a\"").is_empty());
         let e = p.feed(b":1}\n\ndata: x\ndata: y\n\n: comment\n\n");
         assert_eq!(e, vec!["{\"a\":1}".to_string(), "x\ny".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use axum::response::Redirect;
+    use axum::routing::get;
+    use axum::Router;
+
+    use super::client;
+
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn redirects_stay_on_the_configured_origin() {
+        let other = serve(Router::new().route("/", get(|| async { "leaked" }))).await;
+        let target = format!("{other}/");
+        let app = Router::new()
+            .route("/ok", get(|| async { "ok" }))
+            .route("/same", get(|| async { Redirect::temporary("/ok") }))
+            .route(
+                "/cross",
+                get(move || async move { Redirect::temporary(&target) }),
+            );
+        let base = serve(app).await;
+        let get = |path: &str| {
+            client()
+                .get(format!("{base}{path}"))
+                .header("x-api-key", "example")
+                .send()
+        };
+
+        let same = get("/same").await.unwrap();
+        assert_eq!(same.text().await.unwrap(), "ok");
+        assert!(get("/cross").await.unwrap_err().is_redirect());
     }
 }

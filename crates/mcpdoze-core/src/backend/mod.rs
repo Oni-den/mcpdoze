@@ -378,6 +378,13 @@ impl Conn {
         }
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Conn::Stdio(c) => c.is_closed(),
+            Conn::Http(c) => c.is_closed(),
+        }
+    }
+
     pub(crate) fn closed(&self) -> watch::Receiver<bool> {
         match self {
             Conn::Stdio(c) => c.closed(),
